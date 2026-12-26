@@ -23,6 +23,11 @@ on:
         options:
           - DEFAULT_PUBLISH
           - STAGED_PUBLISH
+      cws_cancel_pending:
+        description: 'Cancel an existing pending CWS review before uploading the new version'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -221,6 +226,7 @@ jobs:
           CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID || '4982ddc0-0120-4785-8f89-b3f00ec875e8' }}
           CWS_ITEM_ID: ${{ vars.CWS_ITEM_ID || 'bacajkifbejndmihjbnjbfdeocapkoed' }}
           CWS_PUBLISH_TYPE: ${{ inputs.cws_publish_type || 'DEFAULT_PUBLISH' }}
+          CWS_CANCEL_PENDING: ${{ inputs.cws_cancel_pending || false }}
           CWS_ZIP_NAME: ${{ steps.pack.outputs.cws_zip_name }}
         run: |
           set -euo pipefail
@@ -228,11 +234,16 @@ jobs:
             echo "::notice::Skipping Chrome Web Store API v2 publish — add secret CWS_SERVICE_ACCOUNT_KEY in repository settings to enable automated CWS uploads."
             exit 0
           fi
+          EXTRA_ARGS=()
+          if [ "${CWS_CANCEL_PENDING}" = "true" ]; then
+            EXTRA_ARGS+=(--cancel-pending)
+          fi
           node .github/scripts/publish-cws-v2.mjs \
             --zip "dist-release/${CWS_ZIP_NAME}" \
             --publisher-id "${CWS_PUBLISHER_ID}" \
             --item-id "${CWS_ITEM_ID}" \
-            --publish-type "${CWS_PUBLISH_TYPE}"
+            --publish-type "${CWS_PUBLISH_TYPE}" \
+            "${EXTRA_ARGS[@]}"
 
       - name: Cleanup signing key
         if: always()

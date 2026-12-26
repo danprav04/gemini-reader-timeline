@@ -10,7 +10,7 @@
  *     --publisher-id <uuid> \
  *     --item-id <32-char-id> \
  *     [--publish-type DEFAULT_PUBLISH|STAGED_PUBLISH] \
- *     [--upload-only] [--dry-run]
+ *     [--cancel-pending] [--upload-only] [--dry-run]
  */
 
 import crypto from 'node:crypto';
@@ -34,7 +34,7 @@ function parseArgs(argv) {
       throw new Error(`Unexpected argument: ${token}`);
     }
     const key = token.slice(2);
-    if (key === 'upload-only' || key === 'dry-run') {
+    if (key === 'upload-only' || key === 'dry-run' || key === 'cancel-pending') {
       args[key] = true;
       continue;
     }
@@ -158,6 +158,7 @@ async function main() {
   const publisherId = args['publisher-id'] || process.env.CWS_PUBLISHER_ID || '';
   const itemId = args['item-id'] || process.env.CWS_ITEM_ID || '';
   const publishType = args['publish-type'] || process.env.CWS_PUBLISH_TYPE || 'DEFAULT_PUBLISH';
+  const cancelPending = Boolean(args['cancel-pending']);
   const uploadOnly = Boolean(args['upload-only']);
   const dryRun = Boolean(args['dry-run']);
 
@@ -178,10 +179,11 @@ async function main() {
   const resource = `publishers/${publisherId}/items/${itemId}`;
   const uploadUrl = `${UPLOAD_BASE}/${resource}:upload`;
   const statusUrl = `${API_BASE}/${resource}:fetchStatus`;
+  const cancelUrl = `${API_BASE}/${resource}:cancelSubmission`;
   const publishUrl = `${API_BASE}/${resource}:publish`;
 
   if (dryRun) {
-    console.log(JSON.stringify({ dryRun: true, zipBytes: zipBuf.length, uploadUrl, statusUrl, publishUrl, publishType, uploadOnly }, null, 2));
+    console.log(JSON.stringify({ dryRun: true, zipBytes: zipBuf.length, uploadUrl, statusUrl, cancelUrl, publishUrl, publishType, cancelPending, uploadOnly }, null, 2));
     return;
   }
 
@@ -189,16 +191,53 @@ async function main() {
   const accessToken = await fetchAccessToken(sa);
   const authHeaders = { Authorization: `Bearer ${accessToken}` };
 
+  const attemptUpload = async () => {
+    const res = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/zip',
+      },
+      body: zipBuf,
+    });
+    const text = await res.text();
+    return { res, text };
+  };
+
   console.log(`Uploading ${zipPath} (${zipBuf.length} bytes) to Chrome Web Store API v2...`);
-  const uploadRes = await fetch(uploadUrl, {
-    method: 'POST',
-    headers: {
-      ...authHeaders,
-      'Content-Type': 'application/zip',
-    },
-    body: zipBuf,
-  });
-  const uploadJson = await readJsonResponse(uploadRes, 'CWS upload');
+  let { res: uploadRes, text: uploadText } = await attemptUpload();
+
+  if (!uploadRes.ok && cancelPending && uploadRes.status === 400 && uploadText.includes('NOT_UPDATEABLE')) {
+    console.log('Active review blocks upload (NOT_UPDATEABLE); cancelling pending submission...');
+    const cancelRes = await fetch(cancelUrl, {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+    const cancelText = await cancelRes.text();
+    if (!cancelRes.ok) {
+      throw new Error(`CWS cancelSubmission failed (HTTP ${cancelRes.status}): ${cancelText.slice(0, 600)}`);
+    }
+    console.log('Pending submission cancelled. Waiting 3s before retrying upload...');
+    await sleep(3000);
+    ({ res: uploadRes, text: uploadText } = await attemptUpload());
+  }
+
+  let uploadJson = null;
+  try {
+    uploadJson = uploadText ? JSON.parse(uploadText) : {};
+  } catch {
+    uploadJson = null;
+  }
+  if (!uploadRes.ok) {
+    throw new Error(`CWS upload failed (HTTP ${uploadRes.status}): ${uploadText.slice(0, 600)}`);
+  }
+  if (uploadJson === null) {
+    throw new Error(`CWS upload returned non-JSON response: ${uploadText.slice(0, 300)}`);
+  }
   console.log('Upload response:', JSON.stringify(uploadJson));
 
   let uploadState = uploadJson.uploadState;
