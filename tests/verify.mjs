@@ -722,4 +722,65 @@ await test('response-button.js detects Listen buttons and ignores Stop generatin
   assert.equal(findDirectListenButton(resp3), hebrewListenBtn);
 });
 
+await test('response-button.js ignores Gemini hidden uploader [role=menu] and clicks Listen inside more_horiz menu', async () => {
+  let menuOpen = false;
+  let listenClicked = false;
+  const hiddenUploaderMenu = { isConnected: true, getBoundingClientRect: () => ({ width: 0, height: 0 }) };
+  const moreBtn = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Show more options' : ''),
+    textContent: '',
+    querySelector: (sel) => (sel.includes('fonticon') ? { getAttribute: () => 'more_horiz', textContent: '' } : null),
+    click() { menuOpen = true; },
+  };
+  const menuListenItem = {
+    nodeType: 1,
+    isConnected: true,
+    disabled: false,
+    getAttribute: () => '',
+    textContent: 'Listen',
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 160, height: 36 }),
+    click() { listenClicked = true; },
+  };
+  const ctx = {
+    globalThis: {},
+    window: { addEventListener() {}, innerWidth: 1280, innerHeight: 800 },
+    document: {
+      addEventListener() {},
+      dispatchEvent() {},
+      querySelector: (sel) => (sel === '[role="menu"]' ? hiddenUploaderMenu : null),
+      querySelectorAll: (sel) => {
+        if (sel.includes('.cdk-overlay-pane [role="menu"]')) return [];
+        if (sel.includes('mat-mdc-menu-panel [role="menuitem"]')) return menuOpen ? [menuListenItem] : [];
+        return [];
+      },
+      documentElement: null,
+      body: null,
+    },
+    location: { href: 'https://gemini.google.com/app' },
+    KeyboardEvent: class {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/response-button.js'), 'utf8'), ctx);
+  const { triggerNativeListen, hasVisibleOpenMenu } = ctx.globalThis.__GRT.responseButtonHelpers;
+
+  assert.equal(hasVisibleOpenMenu(), false, 'hidden uploader menu must not block menu opening');
+  const resp = {
+    parentElement: null,
+    querySelector: (sel) => (sel === 'message-actions' ? { querySelectorAll: () => [moreBtn] } : null),
+    querySelectorAll: () => [moreBtn],
+  };
+  const ok = await triggerNativeListen(resp, true);
+  assert.equal(ok, true);
+  assert.equal(menuOpen, true);
+  assert.equal(listenClicked, true);
+});
+
 console.log(`\nAll ${passed} checks passed.`);

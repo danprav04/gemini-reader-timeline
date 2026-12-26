@@ -22,7 +22,7 @@
 
   const AUTO_GEN_STABLE_MS = 1800;
   const AUTO_GEN_MIN_TEXT_LEN = 12;
-  const MENU_WAIT_MS = 650;
+  const MENU_WAIT_MS = 1200;
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   function createSvg(nodes, attrs) {
@@ -140,13 +140,32 @@
     return null;
   }
 
+  function getIconToken(el) {
+    if (!el || !el.querySelector) return '';
+    try {
+      const iconEl = el.querySelector('[fonticon], mat-icon');
+      if (!iconEl) return '';
+      return String(iconEl.getAttribute('fonticon') || iconEl.textContent || '').trim().toLowerCase();
+    } catch {
+      return '';
+    }
+  }
+
   function findMoreMenuButton(respEl) {
     if (!respEl) return null;
-    const scopes = [respEl];
-    if (respEl.parentElement && respEl.parentElement !== document.body) {
-      scopes.push(respEl.parentElement);
+    // Check response message-actions first so we never hit a nested button elsewhere.
+    const actionScopes = [];
+    try {
+      const actions = respEl.querySelector && respEl.querySelector('message-actions');
+      if (actions) actionScopes.push(actions);
+    } catch {
+      // ignore
     }
-    for (const scope of scopes) {
+    actionScopes.push(respEl);
+    if (respEl.parentElement && respEl.parentElement !== document.body) {
+      actionScopes.push(respEl.parentElement);
+    }
+    for (const scope of actionScopes) {
       let buttons;
       try {
         buttons = scope.querySelectorAll('button, [role="button"]');
@@ -159,7 +178,13 @@
         if (btn.disabled) continue;
         const lbl = getButtonLabel(btn);
         const testId = (btn.getAttribute && (btn.getAttribute('data-test-id') || '')).toLowerCase();
-        if (MORE_MENU_RE.test(lbl) || testId.includes('more-menu')) {
+        const icon = getIconToken(btn);
+        if (
+          icon === 'more_horiz' ||
+          icon === 'more_vert' ||
+          MORE_MENU_RE.test(lbl) ||
+          testId.includes('more-menu')
+        ) {
           return btn;
         }
       }
@@ -167,17 +192,40 @@
     return null;
   }
 
+  function hasVisibleOpenMenu() {
+    let menus;
+    try {
+      menus = document.querySelectorAll('.cdk-overlay-pane [role="menu"], .mat-mdc-menu-panel');
+    } catch {
+      return false;
+    }
+    for (const menu of menus) {
+      if (!isVisibleElement(menu)) continue;
+      const rect = menu.getBoundingClientRect();
+      // Ignore tiny/hidden pre-mounted menus (e.g. Gemini's hidden prompt uploader menu).
+      if (rect.width >= 48 && rect.height >= 48) return true;
+    }
+    return false;
+  }
+
   function findListenItemInOpenMenu() {
     let items;
     try {
-      items = document.querySelectorAll('[role="menuitem"], .mat-mdc-menu-item, .cdk-overlay-pane button');
+      items = document.querySelectorAll(
+        '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button, .cdk-overlay-pane .mat-mdc-menu-item, .mat-mdc-menu-panel [role="menuitem"], .mat-mdc-menu-panel button',
+      );
     } catch {
       return null;
     }
     for (const item of items) {
       if (!isVisibleElement(item) || item.disabled) continue;
+      const rect = item.getBoundingClientRect();
+      if (rect.width < 24 || rect.height < 16) continue;
       const lbl = getButtonLabel(item);
-      if (LISTEN_DIRECT_RE.test(lbl)) return item;
+      const icon = getIconToken(item);
+      if (LISTEN_DIRECT_RE.test(lbl) || icon === 'volume_up' || icon === 'brand_awareness') {
+        return item;
+      }
     }
     return null;
   }
@@ -201,8 +249,8 @@
       return true;
     }
     if (!allowMenuOpen) return false;
-    // Avoid colliding with a menu the user already has open.
-    if (document.querySelector('[role="menu"]')) return false;
+    // Only bail if a *visible* overlay menu is already open (Gemini keeps a hidden uploader menu in DOM).
+    if (hasVisibleOpenMenu()) return false;
 
     const moreBtn = findMoreMenuButton(respEl);
     if (!moreBtn) return false;
@@ -721,5 +769,13 @@
   }
 
   GRT.ResponseButtonController = ResponseButtonController;
-  GRT.responseButtonHelpers = { findDirectListenButton, LISTEN_DIRECT_RE, STOP_GENERATING_RE };
+  GRT.responseButtonHelpers = {
+    findDirectListenButton,
+    findMoreMenuButton,
+    findListenItemInOpenMenu,
+    hasVisibleOpenMenu,
+    triggerNativeListen,
+    LISTEN_DIRECT_RE,
+    STOP_GENERATING_RE,
+  };
 })();
