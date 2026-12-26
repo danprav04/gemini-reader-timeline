@@ -60,6 +60,8 @@
   const mseBySourceBuffer = new WeakMap(); // SourceBuffer -> record
 
   let preferredRate = 1;
+  let startPausedPref = true;
+  let expectBackgroundUntilMs = 0;
   let clipSeq = 0;
   let activeClip = null;
   let tickTimer = null;
@@ -352,6 +354,23 @@
       return;
     }
 
+    if (clip.silentPreload) {
+      // Keep UI paused at 0:00 while audio generates silently in the background.
+      const dPre = media.duration;
+      if (Number.isFinite(dPre) && dPre > 0) {
+        clip.lastDuration = dPre;
+      } else if (dPre === Infinity && (!Number.isFinite(clip.lastDuration) || clip.lastDuration <= 0)) {
+        clip.lastDuration = Infinity;
+      }
+      const bufPre = readTimeRanges(media.buffered);
+      const seekPre = readTimeRanges(media.seekable);
+      if (bufPre.length > 0) clip.lastBuffered = bufPre;
+      if (seekPre.length > 0) clip.lastSeekable = seekPre;
+      clip.paused = true;
+      clip.ended = false;
+      return;
+    }
+
     const t = media.currentTime;
     // Ignore spurious 0 reset when a live element reports readyState 0 while we already tracked playback.
     if (Number.isFinite(t) && t >= 0 && !(isLive && t === 0 && media.readyState === 0 && clip.lastTime > 0.05)) {
@@ -428,6 +447,9 @@
       isStream,
       paused: activeClip.paused,
       ended: activeClip.ended,
+      generating: Boolean(activeClip.silentPreload),
+      backgroundOnly: Boolean(activeClip.backgroundOnly),
+      startPaused: startPausedPref,
       seeking: Boolean(media && media.seeking),
       playbackRate: preferredRate,
       buffered,
@@ -505,9 +527,58 @@
     }
   }
 
+  function canFinalizeStartPause(clip, media) {
+    if (!clip || !clip.pendingStartPause || clip.playPromisePending) return false;
+    if (clip.mseRecord) return Boolean(clip.mseRecord.complete);
+    if (clip.fallbackBlob && clip.fallbackBlob.size > 0) return true;
+    if (media && Number.isFinite(media.duration) && media.duration > 0) {
+      const buffered = readTimeRanges(media.buffered);
+      if (getMaxRangeEnd(buffered) >= media.duration - 0.25) return true;
+    }
+    return false;
+  }
+
+  function restoreMuted(clip) {
+    if (!clip) return;
+    if (clip.liveAudio && clip.mutedForPreload) {
+      try {
+        clip.liveAudio.muted = Boolean(clip.origMuted);
+      } catch {
+        // Ignore muted restore failures.
+      }
+      clip.mutedForPreload = false;
+    }
+  }
+
+  function finalizeStartPause(clip, reason) {
+    if (!clip || activeClip !== clip || !clip.pendingStartPause) return;
+    const media = clip.liveAudio;
+    clip.pendingStartPause = false;
+    clip.silentPreload = false;
+    if (media && !clip.liveDead) {
+      try {
+        origPause.call(media);
+      } catch {
+        // Ignore pause failures.
+      }
+      try {
+        media.currentTime = 0;
+      } catch {
+        // Ignore seek failures before metadata.
+      }
+    }
+    restoreMuted(clip);
+    clip.lastTime = 0;
+    clip.paused = true;
+    clip.ended = false;
+    syncTick();
+    emitState(reason || 'start-paused-ready');
+  }
+
   function cleanupClip(clip) {
     if (!clip) return;
     stopTick();
+    restoreMuted(clip);
     if (clip.liveAudio && clip.liveBindings) {
       detachListeners(clip.liveAudio, clip.liveBindings);
     }
@@ -564,9 +635,20 @@
         clip.liveDead = false;
       }
       applyRateAndPitch(media, preferredRate);
+      if (!isFallback && clip.silentPreload) {
+        clip.paused = true;
+        clip.ended = false;
+        snapshotFromMedia(clip, media);
+        emitState('generating');
+        if (canFinalizeStartPause(clip, media)) {
+          finalizeStartPause(clip, 'start-paused-ready');
+        }
+        return;
+      }
       clip.paused = false;
       clip.ended = false;
       clip.dismissed = false;
+      clip.backgroundOnly = false;
       snapshotFromMedia(clip, media);
       syncTick();
       emitState('play');
@@ -575,6 +657,17 @@
     on('playing', () => {
       if (!isCurrentActiveSource()) return;
       applyRateAndPitch(media, preferredRate);
+      if (!isFallback && clip.silentPreload) {
+        clip.paused = true;
+        clip.ended = false;
+        snapshotFromMedia(clip, media);
+        if (canFinalizeStartPause(clip, media)) {
+          finalizeStartPause(clip, 'start-paused-ready');
+        } else {
+          emitState('generating');
+        }
+        return;
+      }
       clip.paused = false;
       clip.ended = false;
       snapshotFromMedia(clip, media);
@@ -592,6 +685,10 @@
 
     on('ended', () => {
       if (!isCurrentActiveSource()) return;
+      if (!isFallback && clip.silentPreload) {
+        finalizeStartPause(clip, 'start-paused-ready');
+        return;
+      }
       snapshotFromMedia(clip, media);
       if (Number.isFinite(clip.lastDuration) && clip.lastDuration > 0) {
         clip.lastTime = clip.lastDuration;
@@ -600,6 +697,13 @@
       clip.ended = true;
       syncTick();
       emitState('ended');
+    });
+
+    on('canplaythrough', () => {
+      if (!isCurrentActiveSource()) return;
+      if (!isFallback && clip.silentPreload && canFinalizeStartPause(clip, media)) {
+        finalizeStartPause(clip, 'start-paused-ready');
+      }
     });
 
     on('timeupdate', () => {
@@ -642,6 +746,10 @@
     on('progress', () => {
       if (!isCurrentActiveSource()) return;
       snapshotFromMedia(clip, media);
+      if (!isFallback && clip.silentPreload && canFinalizeStartPause(clip, media)) {
+        finalizeStartPause(clip, 'start-paused-ready');
+        return;
+      }
       emitState('progress');
     });
 
@@ -967,6 +1075,9 @@
         ensureFallbackUrl(activeClip);
         emitState('blob-recovered');
         analyzeClipPauses(activeClip);
+        if (activeClip.silentPreload && canFinalizeStartPause(activeClip, activeClip.liveAudio)) {
+          finalizeStartPause(activeClip, 'start-paused-ready');
+        }
       })
       .catch(() => {
         // Blob URL may already have been revoked or inaccessible.
@@ -991,6 +1102,7 @@
 
     if (isSameClip) {
       activeClip.dismissed = false;
+      activeClip.backgroundOnly = false;
       if (activeClip.usingFallback && activeClip.fallbackAudio) {
         try { origPause.call(activeClip.fallbackAudio); } catch { /* ignore */ }
         activeClip.usingFallback = false;
@@ -1006,6 +1118,22 @@
     if (activeClip) {
       cleanupClip(activeClip);
       activeClip = null;
+    }
+
+    const isBackgroundTrigger = expectBackgroundUntilMs > Date.now();
+    if (isBackgroundTrigger) {
+      expectBackgroundUntilMs = 0;
+    }
+    const shouldStartPaused = Boolean(isBackgroundTrigger || startPausedPref);
+    const origMuted = Boolean(audio.muted);
+    let mutedForPreload = false;
+    if (shouldStartPaused) {
+      try {
+        audio.muted = true;
+        mutedForPreload = true;
+      } catch {
+        // Ignore muted write errors.
+      }
     }
 
     clipSeq += 1;
@@ -1027,13 +1155,19 @@
       isMediaStream: Boolean(audio.srcObject && !src),
       mimeType: '',
       usingFallback: false,
-      lastTime: Number.isFinite(audio.currentTime) ? audio.currentTime : 0,
+      lastTime: shouldStartPaused ? 0 : (Number.isFinite(audio.currentTime) ? audio.currentTime : 0),
       lastDuration: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : (audio.duration === Infinity ? Infinity : NaN),
       lastBuffered: readTimeRanges(audio.buffered),
       lastSeekable: readTimeRanges(audio.seekable),
-      paused: false,
+      paused: shouldStartPaused,
       ended: false,
-      dismissed: false,
+      dismissed: isBackgroundTrigger,
+      backgroundOnly: isBackgroundTrigger,
+      silentPreload: shouldStartPaused,
+      pendingStartPause: shouldStartPaused,
+      playPromisePending: false,
+      origMuted,
+      mutedForPreload,
       pauses: [],
       pausesDuration: null,
       pausesAnalyzedBlobSize: 0,
@@ -1093,10 +1227,42 @@
           applyRateAndPitch(activeClip.fallbackAudio, preferredRate);
         }
       }
+      if (typeof cmd.startPaused === 'boolean') {
+        startPausedPref = cmd.startPaused;
+      }
       emitState('pong');
       if (activeClip && activeClip.pauses && activeClip.pauses.length > 0) {
         postPauses(activeClip);
       }
+      return;
+    }
+
+    if (action === 'SET_PREFS') {
+      if (typeof cmd.startPaused === 'boolean') {
+        startPausedPref = cmd.startPaused;
+      }
+      if (activeClip) {
+        emitState('prefs');
+      }
+      return;
+    }
+
+    if (action === 'EXPECT_BACKGROUND') {
+      if (cmd.enabled === false) {
+        expectBackgroundUntilMs = 0;
+      } else {
+        const ms = Number.isFinite(cmd.timeoutMs) && cmd.timeoutMs > 0 ? Math.min(cmd.timeoutMs, 30_000) : 15_000;
+        expectBackgroundUntilMs = Date.now() + ms;
+      }
+      return;
+    }
+
+    if (action === 'SHOW') {
+      if (!activeClip) return;
+      activeClip.dismissed = false;
+      activeClip.backgroundOnly = false;
+      syncTick();
+      emitState('show');
       return;
     }
 
@@ -1116,6 +1282,9 @@
 
     if (action === 'PAUSE') {
       const media = getActiveMedia(activeClip);
+      activeClip.pendingStartPause = false;
+      activeClip.silentPreload = false;
+      restoreMuted(activeClip);
       if (media) {
         snapshotFromMedia(activeClip, media);
         try { origPause.call(media); } catch { /* ignore */ }
@@ -1128,7 +1297,12 @@
 
     if (action === 'PLAY') {
       const clip = activeClip;
-      let targetTime = clip.lastTime;
+      const wasSilentPreload = Boolean(clip.silentPreload);
+      clip.pendingStartPause = false;
+      clip.silentPreload = false;
+      clip.backgroundOnly = false;
+      restoreMuted(clip);
+      let targetTime = wasSilentPreload ? 0 : clip.lastTime;
       if (clip.ended && Number.isFinite(clip.lastDuration) && clip.lastTime >= clip.lastDuration - 0.15) {
         targetTime = 0;
         clip.ended = false;
@@ -1153,8 +1327,9 @@
         return;
       }
 
-      if (targetTime === 0 && clip.lastTime > 0.1) {
+      if (targetTime === 0 && (wasSilentPreload || clip.lastTime > 0.1)) {
         try { live.currentTime = 0; } catch { /* ignore */ }
+        clip.lastTime = 0;
       }
       applyRateAndPitch(live, preferredRate);
       clip.dismissed = false;
@@ -1202,6 +1377,11 @@
 
     if (action === 'REPLAY') {
       const clip = activeClip;
+      clip.pendingStartPause = false;
+      clip.silentPreload = false;
+      clip.backgroundOnly = false;
+      clip.dismissed = false;
+      restoreMuted(clip);
       clip.ended = false;
       clip.lastTime = 0;
       if (clip.usingFallback || clip.liveDead || !clip.liveAudio) {
@@ -1440,7 +1620,11 @@
           record.complete = true;
           if (activeClip && activeClip.mseRecord === record) {
             activeClip.fallbackBlobDirty = true;
-            emitState('mse-complete');
+            if (activeClip.silentPreload) {
+              finalizeStartPause(activeClip, 'start-paused-ready');
+            } else {
+              emitState('mse-complete');
+            }
             analyzeClipPauses(activeClip);
           }
         }
@@ -1522,16 +1706,33 @@
     } catch {
       // Never break page audio playback.
     }
+    if (captured) captured.playPromisePending = true;
     const result = origPlay.apply(this, arguments);
     if (captured && result && typeof result.then === 'function') {
-      // Observe rejection without altering or swallowing the promise returned to the page.
-      result.then(undefined, () => {
-        if (activeClip === captured && captured.liveAudio === this && !captured.usingFallback) {
-          captured.paused = true;
-          syncTick();
-          emitState('play-rejected');
-        }
-      });
+      // Observe settle/rejection without altering or swallowing the promise returned to the page.
+      result.then(
+        () => {
+          if (activeClip === captured && captured.liveAudio === this) {
+            captured.playPromisePending = false;
+            if (captured.pendingStartPause && canFinalizeStartPause(captured, this)) {
+              finalizeStartPause(captured, 'start-paused-ready');
+            }
+          }
+        },
+        () => {
+          if (activeClip === captured && captured.liveAudio === this && !captured.usingFallback) {
+            captured.playPromisePending = false;
+            captured.pendingStartPause = false;
+            captured.silentPreload = false;
+            restoreMuted(captured);
+            captured.paused = true;
+            syncTick();
+            emitState('play-rejected');
+          }
+        },
+      );
+    } else if (captured) {
+      captured.playPromisePending = false;
     }
     return result;
   };

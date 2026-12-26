@@ -13,7 +13,7 @@
         <div class="heading">
           <div class="title-row">
             <h1 class="title">Reader Timeline</h1>
-            <span class="version" id="version-badge">v1.2.0</span>
+            <span class="version" id="version-badge">v1.3.0</span>
           </div>
           <p class="subtitle">Audio controls for Gemini Listen</p>
         </div>
@@ -34,11 +34,31 @@
         </div>
       </section>
 
+      <section class="card" aria-labelledby="behavior-label">
+        <h2 class="label" id="behavior-label">Playback behavior</h2>
+        <label class="toggle-row" for="toggle-start-paused">
+          <span class="toggle-copy">
+            <span class="toggle-title">Start paused</span>
+            <span class="toggle-desc">Generate audio silently in background at 0:00</span>
+          </span>
+          <input type="checkbox" class="toggle-input" id="toggle-start-paused" checked />
+          <span class="toggle-track" aria-hidden="true"></span>
+        </label>
+        <label class="toggle-row" for="toggle-auto-generate">
+          <span class="toggle-copy">
+            <span class="toggle-title">Auto-generate on new replies</span>
+            <span class="toggle-desc">Prepare audio quietly; open player only on click</span>
+          </span>
+          <input type="checkbox" class="toggle-input" id="toggle-auto-generate" />
+          <span class="toggle-track" aria-hidden="true"></span>
+        </label>
+      </section>
+
       <section class="card" aria-labelledby="how-label">
         <h2 class="label" id="how-label">How to use</h2>
         <ol class="steps">
           <li>Open a conversation on <strong>gemini.google.com</strong>.</li>
-          <li>Click <strong>Listen</strong> on any response to launch the floating timeline.</li>
+          <li>Click the floating <strong>Listen</strong> pill on a reply to open the player.</li>
         </ol>
         <div class="shortcuts" aria-label="Keyboard shortcuts">
           <div class="shortcut"><kbd>Alt+Click</kbd><span>Jump to text</span></div>
@@ -51,8 +71,8 @@
       <section class="privacy-box" aria-label="Privacy notice">
         <p>
           <strong>Local only:</strong> Audio and response text are processed strictly in your
-          browser and never leave your device. Only your speed, card position, and collapsed
-          state are saved in local extension storage.
+          browser and never leave your device. Only your speed, playback options, card position,
+          and collapsed state are saved locally.
         </p>
       </section>
 

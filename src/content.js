@@ -2,17 +2,29 @@
   'use strict';
 
   const GRT = (globalThis.__GRT = globalThis.__GRT || {});
-  const { CONSTANTS, FloatingPlayer, TextSeeker } = GRT;
+  const { CONSTANTS, FloatingPlayer, TextSeeker, ResponseButtonController } = GRT;
 
   if (globalThis.__grtContentLoaded) return;
   globalThis.__grtContentLoaded = true;
 
-  const { CHANNEL, SOURCE_HOOK, SOURCE_UI, STORAGE_KEYS, SPEEDS, DEFAULT_SPEED, SKIP_SECONDS } = CONSTANTS;
+  const {
+    CHANNEL,
+    SOURCE_HOOK,
+    SOURCE_UI,
+    STORAGE_KEYS,
+    SPEEDS,
+    DEFAULT_SPEED,
+    DEFAULT_START_PAUSED,
+    DEFAULT_AUTO_GENERATE,
+    SKIP_SECONDS,
+  } = CONSTANTS;
 
   const prefs = {
     playbackRate: DEFAULT_SPEED,
     position: null,
     minimized: false,
+    startPaused: DEFAULT_START_PAUSED,
+    autoGenerate: DEFAULT_AUTO_GENERATE,
   };
 
   let lastState = { hasClip: false, dismissed: false };
@@ -39,7 +51,13 @@
       if (hasChromeStorage()) {
         try {
           chrome.storage.local.get(
-            [STORAGE_KEYS.playbackRate, STORAGE_KEYS.position, STORAGE_KEYS.minimized],
+            [
+              STORAGE_KEYS.playbackRate,
+              STORAGE_KEYS.position,
+              STORAGE_KEYS.minimized,
+              STORAGE_KEYS.startPaused,
+              STORAGE_KEYS.autoGenerate,
+            ],
             (items) => {
               if (chrome.runtime && chrome.runtime.lastError) {
                 resolve(loadPrefsLocalFallback());
@@ -66,10 +84,14 @@
       const rateRaw = localStorage.getItem(STORAGE_KEYS.playbackRate);
       const posRaw = localStorage.getItem(STORAGE_KEYS.position);
       const minRaw = localStorage.getItem(STORAGE_KEYS.minimized);
+      const spRaw = localStorage.getItem(STORAGE_KEYS.startPaused);
+      const agRaw = localStorage.getItem(STORAGE_KEYS.autoGenerate);
       applyLoadedPrefs({
         [STORAGE_KEYS.playbackRate]: rateRaw ? JSON.parse(rateRaw) : undefined,
         [STORAGE_KEYS.position]: posRaw ? JSON.parse(posRaw) : undefined,
         [STORAGE_KEYS.minimized]: minRaw ? JSON.parse(minRaw) : undefined,
+        [STORAGE_KEYS.startPaused]: spRaw ? JSON.parse(spRaw) : undefined,
+        [STORAGE_KEYS.autoGenerate]: agRaw ? JSON.parse(agRaw) : undefined,
       });
     } catch {
       // Ignore storage access errors.
@@ -87,6 +109,12 @@
     }
     if (typeof items[STORAGE_KEYS.minimized] === 'boolean') {
       prefs.minimized = items[STORAGE_KEYS.minimized];
+    }
+    if (typeof items[STORAGE_KEYS.startPaused] === 'boolean') {
+      prefs.startPaused = items[STORAGE_KEYS.startPaused];
+    }
+    if (typeof items[STORAGE_KEYS.autoGenerate] === 'boolean') {
+      prefs.autoGenerate = items[STORAGE_KEYS.autoGenerate];
     }
   }
 
@@ -178,6 +206,15 @@
             postToHook({ type: 'SET_RATE', rate: next });
           }
         }
+        const spChange = changes[STORAGE_KEYS.startPaused];
+        if (spChange && typeof spChange.newValue === 'boolean') {
+          prefs.startPaused = spChange.newValue;
+          postToHook({ type: 'SET_PREFS', startPaused: prefs.startPaused });
+        }
+        const agChange = changes[STORAGE_KEYS.autoGenerate];
+        if (agChange && typeof agChange.newValue === 'boolean') {
+          prefs.autoGenerate = agChange.newValue;
+        }
       });
     } catch {
       // Ignore storage listener errors.
@@ -223,6 +260,15 @@
       getState: () => lastState,
       onSeek: (time) => postToHook({ type: 'SEEK', time }),
       isEditableEventTarget,
+    })
+    : null;
+
+  const responseButton = ResponseButtonController
+    ? new ResponseButtonController({
+      getState: () => lastState,
+      getPrefs: () => prefs,
+      onExpectBackground: (enabled) => postToHook({ type: 'EXPECT_BACKGROUND', enabled, timeoutMs: 15000 }),
+      onShowPlayer: () => postToHook({ type: 'SHOW' }),
     })
     : null;
 
@@ -279,7 +325,7 @@
     if (data.channel !== CHANNEL || data.source !== SOURCE_HOOK) return;
 
     if (data.type === 'HOOK_READY') {
-      postToHook({ type: 'PING', playbackRate: prefs.playbackRate });
+      postToHook({ type: 'PING', playbackRate: prefs.playbackRate, startPaused: prefs.startPaused });
       return;
     }
 
@@ -289,6 +335,9 @@
         textSeeker.clearPausesIfNewClip(data.clipId);
       }
       player.updateState(data);
+      if (responseButton) {
+        responseButton.onStateUpdate(data);
+      }
       return;
     }
 
@@ -309,6 +358,6 @@
     player.minimized = prefs.minimized;
     player.position = prefs.position;
     player.setPlaybackRateLocal(prefs.playbackRate);
-    postToHook({ type: 'PING', playbackRate: prefs.playbackRate });
+    postToHook({ type: 'PING', playbackRate: prefs.playbackRate, startPaused: prefs.startPaused });
   });
 })();

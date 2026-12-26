@@ -70,6 +70,7 @@ await test('all shipped JS files parse cleanly and avoid unsafe DOM/remote-code 
     'src/styles.js',
     'src/player.js',
     'src/text-seek.js',
+    'src/response-button.js',
     'src/content.js',
     'popup/popup.js',
   ];
@@ -294,8 +295,8 @@ await test('hook.js captures detached audio, clones blobs, survives revokeObject
   await vid.play();
   assert.equal(lastState(), undefined, 'video should not be captured');
 
-  // 1. Set persisted speed before Listen starts.
-  sendCmd({ type: 'PING', playbackRate: 1.5 });
+  // 1. Set persisted speed before Listen starts (disable startPaused to test active playback path).
+  sendCmd({ type: 'PING', playbackRate: 1.5, startPaused: false });
   assert.equal(lastState().hasClip, false);
   assert.equal(lastState().playbackRate, 1.5);
 
@@ -548,6 +549,177 @@ await test('text-seek.js weights Hebrew/math accurately and aligns sentence brea
     snapToOnset: true,
   });
   assert.ok(Math.abs(snapped - 5.6) < 0.05, `Expected snap to 5.6s speech onset, got ${snapped}`);
+});
+
+await test('hook.js startPaused mutes & pauses after play settles, and EXPECT_BACKGROUND keeps popup hidden until SHOW', async () => {
+  const posted = [];
+  const messageListeners = [];
+  let urlSeq = 0;
+
+  class FakeTimeRanges {
+    constructor(ranges = []) { this._ranges = ranges; }
+    get length() { return this._ranges.length; }
+    start(i) { return this._ranges[i][0]; }
+    end(i) { return this._ranges[i][1]; }
+  }
+
+  class FakeHTMLMediaElement {
+    constructor() {
+      this.tagName = 'AUDIO';
+      this.src = '';
+      this.currentSrc = '';
+      this.srcObject = null;
+      this.currentTime = 0;
+      this.duration = 60;
+      this.paused = true;
+      this.ended = false;
+      this.muted = false;
+      this.playbackRate = 1;
+      this.preservesPitch = false;
+      this.readyState = 4;
+      this.buffered = new FakeTimeRanges([[0, 60]]);
+      this.seekable = new FakeTimeRanges([[0, 60]]);
+      this._listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      list.push(fn);
+      this._listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      this._listeners.set(type, list.filter((f) => f !== fn));
+    }
+    dispatch(type) {
+      for (const fn of (this._listeners.get(type) || []).slice()) fn();
+    }
+    load() {}
+    querySelector() { return null; }
+  }
+  FakeHTMLMediaElement.prototype.play = function () {
+    this.paused = false;
+    this.dispatch('play');
+    return Promise.resolve();
+  };
+  FakeHTMLMediaElement.prototype.pause = function () {
+    this.paused = true;
+    this.dispatch('pause');
+  };
+
+  class FakeMediaSource {
+    addSourceBuffer() { return new FakeSourceBuffer(); }
+    endOfStream() {}
+  }
+  class FakeSourceBuffer {}
+  FakeSourceBuffer.prototype.appendBuffer = function () {};
+
+  const sandbox = {
+    HTMLMediaElement: FakeHTMLMediaElement,
+    HTMLAudioElement: FakeHTMLMediaElement,
+    Audio: FakeHTMLMediaElement,
+    URL: {
+      createObjectURL() { return `blob:https://gemini.google.com/bg-${++urlSeq}`; },
+      revokeObjectURL() {},
+    },
+    Blob,
+    MediaSource: FakeMediaSource,
+    SourceBuffer: FakeSourceBuffer,
+    ArrayBuffer,
+    Uint8Array,
+    atob,
+    fetch: async () => ({ ok: false }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    document: {
+      body: { appendChild() {} },
+      documentElement: { appendChild() {} },
+      createElement: () => ({ style: {}, click() {}, remove() {} }),
+    },
+    window: {
+      location: { origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app' },
+      postMessage(msg) { posted.push(msg); },
+      addEventListener(type, fn) { if (type === 'message') messageListeners.push(fn); },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/hook.js'), 'utf8'), sandbox);
+
+  const sendCmd = (cmd) => {
+    const evt = {
+      source: sandbox.window,
+      origin: 'https://gemini.google.com',
+      data: Object.assign({ channel: 'gemini-reader-timeline:v1', source: 'ui' }, cmd),
+    };
+    for (const fn of messageListeners) fn(evt);
+  };
+  const lastState = () => [...posted].reverse().find((m) => m.type === 'STATE');
+
+  // Default startPaused is true; request background generation (keeps dismissed: true).
+  sendCmd({ type: 'EXPECT_BACKGROUND', enabled: true, timeoutMs: 15000 });
+  const blobUrl = sandbox.URL.createObjectURL(new Blob([new Uint8Array([0x49, 0x44, 0x33, 4])], { type: 'audio/mpeg' }));
+  const audio = new FakeHTMLMediaElement();
+  audio.src = blobUrl;
+  audio.currentSrc = blobUrl;
+
+  const playPromise = audio.play();
+  // Immediately muted before promise settles so zero sound leaks.
+  assert.equal(audio.muted, true);
+  await playPromise;
+  await Promise.resolve();
+
+  // After play settles, clip must be paused at 0:00, unmuted back to original false, and still hidden.
+  assert.equal(audio.paused, true);
+  assert.equal(audio.currentTime, 0);
+  assert.equal(audio.muted, false);
+  const bgState = lastState();
+  assert.equal(bgState.paused, true);
+  assert.equal(bgState.generating, false);
+  assert.equal(bgState.dismissed, true);
+  assert.equal(bgState.backgroundOnly, true);
+
+  // Clicking the visible Listen/Open player button sends SHOW -> reveals popup without starting playback.
+  sendCmd({ type: 'SHOW' });
+  const shownState = lastState();
+  assert.equal(shownState.dismissed, false);
+  assert.equal(shownState.backgroundOnly, false);
+  assert.equal(shownState.paused, true);
+
+  // Pressing PLAY unmutes and starts playing cleanly.
+  sendCmd({ type: 'PLAY' });
+  await Promise.resolve();
+  assert.equal(audio.paused, false);
+  assert.equal(audio.muted, false);
+});
+
+await test('response-button.js detects Listen buttons and ignores Stop generating', () => {
+  const ctx = {
+    globalThis: {},
+    window: { addEventListener() {}, innerWidth: 1280, innerHeight: 800 },
+    document: { addEventListener() {}, querySelectorAll: () => [], documentElement: null, body: null },
+    location: { href: 'https://gemini.google.com/app' },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/response-button.js'), 'utf8'), ctx);
+  const { findDirectListenButton } = ctx.globalThis.__GRT.responseButtonHelpers;
+
+  const stopBtn = { nodeType: 1, disabled: false, getAttribute: (k) => (k === 'aria-label' ? 'Stop generating' : ''), textContent: '' };
+  const listenBtn = { nodeType: 1, disabled: false, getAttribute: (k) => (k === 'aria-label' ? 'Listen' : ''), textContent: '' };
+  const hebrewListenBtn = { nodeType: 1, disabled: false, getAttribute: (k) => (k === 'aria-label' ? 'האזן לתשובה' : ''), textContent: '' };
+
+  const resp1 = { parentElement: null, querySelectorAll: () => [stopBtn, listenBtn] };
+  assert.equal(findDirectListenButton(resp1), listenBtn);
+  const resp2 = { parentElement: null, querySelectorAll: () => [stopBtn] };
+  assert.equal(findDirectListenButton(resp2), null);
+  const resp3 = { parentElement: null, querySelectorAll: () => [hebrewListenBtn] };
+  assert.equal(findDirectListenButton(resp3), hebrewListenBtn);
 });
 
 console.log(`\nAll ${passed} checks passed.`);

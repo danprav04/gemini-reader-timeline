@@ -15,7 +15,9 @@ Because it attaches to Gemini's native `<audio>` playback instead of using third
 - **Scrubbable seek bar:** Smooth progress bar with buffered range indicator, hover timestamp preview, and click-or-drag seeking without restarting playback.
 - **`Alt + Click` jump on response text:** Hold `Alt` and hover over any English, Hebrew (RTL), or mixed math text in a Gemini response to preview the target timestamp (with a non-invasive Shadow DOM word highlight), then click to jump directly there. Combines Hebrew/English/math/punctuation duration weighting with local acoustic silence-gap alignment (`OfflineAudioContext.decodeAudioData`) so jumps snap cleanly to sentence starts and speech pauses.
 - **Transport controls:** Play / Pause, `-5s`, `+5s`, and Replay from start.
-- **Speed pills & toolbar popup:** Quick toggles for `0.75×`, `1×`, `1.25×`, `1.5×`, `1.75×`, and `2×` with `preservesPitch = true`, persisted locally and synced across tabs via `chrome.storage.local` (with an interactive toolbar popup for speed selection, shortcut reference, and local-only privacy disclosure).
+- **Start paused & visible Listen pill:** By default, pressing Listen starts paused and muted while audio generates cleanly in the background — click Play when you're ready. A sleek floating **Listen / Open player** pill sits at the top-right of each Gemini reply (inside a closed Shadow DOM) so you never have to hunt through menus.
+- **Optional auto-generate on new replies:** Toggle **Auto-generate on new replies** in the toolbar popup to prepare audio silently in the background as soon as a new reply finishes streaming. The floating controller stays hidden until you click the floating **Open player** pill.
+- **Speed pills & toolbar popup:** Quick toggles for `0.75×`, `1×`, `1.25×`, `1.5×`, `1.75×`, and `2×` with `preservesPitch = true`, persisted locally and synced across tabs via `chrome.storage.local` (alongside Start paused and Auto-generate toggles, shortcut reference, and local-only privacy disclosure).
 - **Audio download:** Header button downloads the captured Gemini Listen clip (sniffing MIME/magic bytes for `.mp3`, `.wav`, `.ogg`, `.webm`, `.m4a`, or `.flac`).
 
 ## Keyboard Shortcuts
@@ -66,6 +68,7 @@ src/
   styles.js                   Scoped dark-mode CSS injected into the closed Shadow DOM
   player.js                   Floating card & minimized pill UI, scrubber, drag controller
   text-seek.js                Alt+Click text-to-audio seeking, RTL/math weighting, overlay
+  response-button.js          Visible top-right Listen/Open player pill & optional auto-generator
   content.js                  ISOLATED-world storage bridge, message bus, keyboard shortcuts
 icons/                        16, 32, 48, 128 PNG icons (128x128 has 16px transparent margin)
 scripts/
@@ -81,7 +84,7 @@ tests/verify.mjs              Zero-dependency unit & static checks
 
 ## Permissions & Privacy
 
-- **Permissions:** `storage` only (persists playback speed, card position, and collapsed state locally).
+- **Permissions:** `storage` only (persists playback speed, start-paused/auto-generate toggles, card position, and collapsed state locally).
 - **Scope:** Runs strictly on `https://gemini.google.com/*` top frame (`all_frames: false`).
 - **No external requests:** Audio and response text never leave your browser. Zero telemetry, zero analytics, zero third-party dependencies. See [PRIVACY.md](PRIVACY.md).
 

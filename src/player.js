@@ -836,19 +836,23 @@
       if (!visible) return;
 
       // Status dot & badge
-      const isPlaying = !s.paused && !s.ended;
+      const isPlaying = !s.paused && !s.ended && !s.generating;
+      const isGenerating = Boolean(s.generating);
       const isStreamingMode = !s.durationIsFinite && (s.isStream || s.durationIsInfinity);
       const isSavedMode = s.liveDead && s.canResume;
 
       for (const dot of [r.statusDot, r.miniDot]) {
         dot.classList.remove('playing', 'saved', 'stream');
         if (isPlaying) dot.classList.add('playing');
-        else if (isStreamingMode) dot.classList.add('stream');
+        else if (isGenerating || isStreamingMode) dot.classList.add('stream');
         else if (isSavedMode) dot.classList.add('saved');
       }
 
       r.badge.className = 'grt-badge';
-      if (isStreamingMode) {
+      if (isGenerating) {
+        r.badge.textContent = 'Preparing';
+        r.badge.classList.add('is-stream');
+      } else if (isStreamingMode) {
         r.badge.textContent = 'Live';
         r.badge.classList.add('is-stream');
       } else if (isSavedMode) {
