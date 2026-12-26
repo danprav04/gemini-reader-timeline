@@ -28,6 +28,7 @@
   const MAX_BLOB_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB total LRU cap
   const MAX_MSE_ENTRIES = 8;
   const MAX_MSE_BYTES = 64 * 1024 * 1024; // 64 MB per MediaSource stream
+  const MAX_MSE_CACHE_BYTES = 96 * 1024 * 1024; // 96 MB total across all MSE streams
   const MAX_PAUSE_ANALYZE_BYTES = 12 * 1024 * 1024; // 12 MB cap for local pause detection
   const TICK_INTERVAL_MS = 180;
   const TINY_UNLOCK_DATA_URL_BYTES = 256;
@@ -89,7 +90,19 @@
       mime.includes('json') ||
       mime.includes('pdf') ||
       mime.includes('wasm') ||
-      mime.includes('xml')
+      mime.includes('xml') ||
+      mime.includes('html') ||
+      mime.includes('css') ||
+      mime.includes('csv') ||
+      mime.includes('svg') ||
+      mime.includes('zip') ||
+      mime.includes('gzip') ||
+      mime.includes('tar') ||
+      mime.includes('rar') ||
+      mime.includes('msword') ||
+      mime.includes('officedocument') ||
+      mime.includes('spreadsheet') ||
+      mime.includes('presentation')
     ) {
       return false;
     }
@@ -132,9 +145,17 @@
     }
   }
 
+  function getTotalCachedMseBytes() {
+    let total = 0;
+    for (const record of mseByUrl.values()) {
+      total += record.totalBytes || 0;
+    }
+    return total;
+  }
+
   function evictMseCache() {
     const pinnedSrc = activeClip ? activeClip.liveSrc : null;
-    while (mseByUrl.size > MAX_MSE_ENTRIES) {
+    while (mseByUrl.size > MAX_MSE_ENTRIES || getTotalCachedMseBytes() > MAX_MSE_CACHE_BYTES) {
       let evictKey = null;
       for (const key of mseByUrl.keys()) {
         if (key !== pinnedSrc) {
@@ -401,7 +422,7 @@
       clipId: activeClip.id,
       dismissed: activeClip.dismissed,
       currentTime: Number.isFinite(activeClip.lastTime) ? activeClip.lastTime : 0,
-      duration: hasFiniteDuration ? duration : (duration === Infinity ? null : null),
+      duration: hasFiniteDuration ? duration : null,
       durationIsFinite: hasFiniteDuration,
       durationIsInfinity: duration === Infinity,
       isStream,
@@ -446,10 +467,10 @@
   }
 
   function syncTick() {
-    if (activeClip && !activeClip.paused && !activeClip.dismissed) {
+    if (activeClip && !activeClip.paused && !activeClip.dismissed && !(activeClip.liveDead && !activeClip.usingFallback)) {
       if (tickTimer === null) {
         tickTimer = setInterval(() => {
-          if (!activeClip || activeClip.paused || activeClip.dismissed) {
+          if (!activeClip || activeClip.paused || activeClip.dismissed || (activeClip.liveDead && !activeClip.usingFallback)) {
             stopTick();
             return;
           }
@@ -486,6 +507,7 @@
 
   function cleanupClip(clip) {
     if (!clip) return;
+    stopTick();
     if (clip.liveAudio && clip.liveBindings) {
       detachListeners(clip.liveAudio, clip.liveBindings);
     }
@@ -790,6 +812,10 @@
       if (p && typeof p.catch === 'function') {
         p.catch(() => {
           if (activeClip === clip && clip.usingFallback) {
+            if (clip.fallbackPreMuted) {
+              audio.muted = false;
+              clip.fallbackPreMuted = false;
+            }
             clip.paused = true;
             syncTick();
             emitState('play-blocked');
@@ -1018,10 +1044,15 @@
       const cachedBlob = blobCache.get(src);
       const mseRecord = mseByUrl.get(src);
       if (cachedBlob) {
+        // Refresh insertion order for true LRU eviction.
+        blobCache.delete(src);
+        blobCache.set(src, cachedBlob);
         clip.fallbackBlob = cachedBlob.blob;
         clip.mimeType = cachedBlob.mimeType || '';
         ensureFallbackUrl(clip);
       } else if (mseRecord) {
+        mseByUrl.delete(src);
+        mseByUrl.set(src, mseRecord);
         clip.mseRecord = mseRecord;
         clip.mimeType = stripCodecParams(mseRecord.mimeType) || '';
         clip.fallbackBlobDirty = true;
@@ -1298,6 +1329,14 @@
       let blob = clip.fallbackBlob;
       if (!blob && (clip.remoteUrl || (clip.liveSrc && !clip.liveDead))) {
         const fetchTarget = clip.remoteUrl || clip.liveSrc;
+        let allowed = false;
+        try {
+          const parsed = new URL(fetchTarget, window.location.href || window.location.origin);
+          allowed = parsed.protocol === 'blob:' || parsed.protocol === 'https:' || (parsed.protocol === 'http:' && parsed.origin === window.location.origin);
+        } catch {
+          allowed = false;
+        }
+        if (!allowed) throw new Error('disallowed-url');
         const res = await fetch(fetchTarget);
         if (!res.ok) throw new Error('HTTP ' + res.status);
         blob = await res.blob();
@@ -1376,13 +1415,6 @@
     };
   }
 
-  if (origRevokeObjectURL) {
-    URL.revokeObjectURL = function revokeObjectURL(url) {
-      // Allow Gemini to revoke its own URL; we preserve cloned Blobs / MSE chunks separately.
-      return origRevokeObjectURL.apply(this, arguments);
-    };
-  }
-
   if (origAddSourceBuffer) {
     MediaSource.prototype.addSourceBuffer = function addSourceBuffer(mimeType) {
       const sb = origAddSourceBuffer.apply(this, arguments);
@@ -1441,6 +1473,7 @@
         if (record.totalBytes + copy.byteLength <= MAX_MSE_BYTES) {
           record.chunks.push(copy);
           record.totalBytes += copy.byteLength;
+          evictMseCache();
           if (activeClip && activeClip.mseRecord === record) {
             activeClip.fallbackBlobDirty = true;
             scheduleMseEmit();
@@ -1477,21 +1510,35 @@
   };
 
   HTMLMediaElement.prototype.play = function play() {
+    let captured = null;
     try {
       if (isAudioElement(this)) {
         const src = getMediaSrc(this);
         if (src || this.srcObject) {
           captureAudio(this, src);
+          captured = activeClip;
         }
       }
     } catch {
       // Never break page audio playback.
     }
-    return origPlay.apply(this, arguments);
+    const result = origPlay.apply(this, arguments);
+    if (captured && result && typeof result.then === 'function') {
+      // Observe rejection without altering or swallowing the promise returned to the page.
+      result.then(undefined, () => {
+        if (activeClip === captured && captured.liveAudio === this && !captured.usingFallback) {
+          captured.paused = true;
+          syncTick();
+          emitState('play-rejected');
+        }
+      });
+    }
+    return result;
   };
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
+    if (window.location.origin !== 'null' && event.origin && event.origin !== window.location.origin) return;
     const data = event.data;
     if (!data || typeof data !== 'object') return;
     if (data.channel !== CHANNEL || data.source !== SOURCE_UI) return;

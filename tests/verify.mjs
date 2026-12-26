@@ -17,13 +17,21 @@ async function test(name, fn) {
   console.log(`PASS  ${name}`);
 }
 
-await test('manifest.json is valid MV3 and strictly scoped to gemini.google.com', () => {
+await test('manifest.json is valid MV3, CWS-compliant, and strictly scoped to gemini.google.com', () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
   assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.name, 'Reader Timeline for Gemini');
+  assert.ok(manifest.name.length <= 75, `name exceeds 75 chars: ${manifest.name.length}`);
+  assert.ok(manifest.description.length <= 132, `description exceeds 132 chars: ${manifest.description.length}`);
   assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+  assert.match(manifest.homepage_url, /^https:\/\//);
   assert.deepEqual(manifest.permissions, ['storage']);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.web_accessible_resources, undefined);
+  assert.equal(manifest.update_url, undefined);
+  assert.equal(manifest.key, undefined);
+  assert.equal(manifest.action.default_popup, 'popup/popup.html');
+  assert.ok(fs.existsSync(path.join(ROOT, manifest.action.default_popup)), 'Missing popup HTML');
 
   assert.equal(manifest.content_scripts.length, 2);
   const [mainCs, isoCs] = manifest.content_scripts;
@@ -40,19 +48,49 @@ await test('manifest.json is valid MV3 and strictly scoped to gemini.google.com'
   for (const script of [...mainCs.js, ...isoCs.js]) {
     assert.ok(fs.existsSync(path.join(ROOT, script)), `Missing script: ${script}`);
   }
-  for (const iconPath of Object.values(manifest.icons)) {
+  for (const [sizeStr, iconPath] of Object.entries(manifest.icons)) {
     const full = path.join(ROOT, iconPath);
     assert.ok(fs.existsSync(full), `Missing icon: ${iconPath}`);
-    const sig = fs.readFileSync(full).subarray(0, 8);
+    const buf = fs.readFileSync(full);
+    const sig = buf.subarray(0, 8);
     assert.deepEqual(sig, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), `Invalid PNG: ${iconPath}`);
+    const w = buf.readUInt32BE(16);
+    const h = buf.readUInt32BE(20);
+    assert.equal(w, Number(sizeStr), `Icon width mismatch for ${iconPath}`);
+    assert.equal(h, Number(sizeStr), `Icon height mismatch for ${iconPath}`);
   }
+  assert.ok(fs.existsSync(path.join(ROOT, 'PRIVACY.md')), 'Missing PRIVACY.md');
+  assert.ok(fs.existsSync(path.join(ROOT, 'docs/CHROME_WEB_STORE.md')), 'Missing docs/CHROME_WEB_STORE.md');
 });
 
-await test('all JS files parse with zero syntax errors', () => {
-  for (const rel of ['src/hook.js', 'src/constants.js', 'src/styles.js', 'src/player.js', 'src/text-seek.js', 'src/content.js']) {
+await test('all shipped JS files parse cleanly and avoid unsafe DOM/remote-code patterns', () => {
+  const jsFiles = [
+    'src/hook.js',
+    'src/constants.js',
+    'src/styles.js',
+    'src/player.js',
+    'src/text-seek.js',
+    'src/content.js',
+    'popup/popup.js',
+  ];
+  const banned = [
+    /\beval\s*\(/,
+    /\bnew\s+Function\b/,
+    /\bdocument\.write\s*\(/,
+    /\.innerHTML\s*=/,
+    /\.outerHTML\s*=/,
+    /\.insertAdjacentHTML\s*\(/,
+  ];
+  for (const rel of jsFiles) {
     const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     new vm.Script(code, { filename: rel });
+    for (const re of banned) {
+      assert.equal(re.test(code), false, `Disallowed pattern ${re} in ${rel}`);
+    }
   }
+  const popupHtml = fs.readFileSync(path.join(ROOT, 'popup/popup.html'), 'utf8');
+  assert.equal(/<script[^>]+src\s*=\s*["']https?:/i.test(popupHtml), false, 'Remote script in popup.html');
+  assert.equal(/<link[^>]+href\s*=\s*["']https?:/i.test(popupHtml), false, 'Remote stylesheet in popup.html');
 });
 
 await test('player.js every this.refs/r.* property is registered in this.refs', () => {
@@ -208,7 +246,11 @@ await test('hook.js captures detached audio, clones blobs, survives revokeObject
     Uint8Array,
     atob,
     fetch: async () => ({ ok: false }),
-    setTimeout,
+    setTimeout: (fn, ms, ...args) => {
+      const handle = setTimeout(fn, ms, ...args);
+      if (ms >= 1000 && typeof handle.unref === 'function') handle.unref();
+      return handle;
+    },
     clearTimeout,
     setInterval: () => 1,
     clearInterval: () => {},
@@ -219,7 +261,7 @@ await test('hook.js captures detached audio, clones blobs, survives revokeObject
       createElement: () => ({ style: {}, click() {}, remove() {} }),
     },
     window: {
-      location: { origin: 'https://gemini.google.com' },
+      location: { origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app' },
       postMessage(msg) { posted.push(msg); },
       addEventListener(type, fn) {
         if (type === 'message') messageListeners.push(fn);
@@ -227,16 +269,23 @@ await test('hook.js captures detached audio, clones blobs, survives revokeObject
     },
   };
   sandbox.globalThis = sandbox;
+  const origRevokeFn = sandbox.URL.revokeObjectURL;
   vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/hook.js'), 'utf8'), sandbox);
+  assert.equal(sandbox.URL.revokeObjectURL, origRevokeFn, 'URL.revokeObjectURL should not be monkey-patched');
 
-  const sendCmd = (cmd) => {
+  const sendCmd = (cmd, origin = 'https://gemini.google.com') => {
     const evt = {
       source: sandbox.window,
+      origin,
       data: Object.assign({ channel: 'gemini-reader-timeline:v1', source: 'ui' }, cmd),
     };
     for (const fn of messageListeners) fn(evt);
   };
   const lastState = () => [...posted].reverse().find((m) => m.type === 'STATE');
+
+  // -1. Cross-origin spoofed messages are ignored even if source matches.
+  sendCmd({ type: 'PING', playbackRate: 2 }, 'https://evil.example');
+  assert.equal(lastState(), undefined, 'cross-origin message must be ignored');
 
   // 0. Ignore <video> elements completely.
   const vid = new FakeHTMLVideoElement();
@@ -404,7 +453,11 @@ await test('hook.js captures MediaSource audio chunks and enables download/fallb
     Uint8Array,
     atob,
     fetch: async () => ({ ok: false }),
-    setTimeout,
+    setTimeout: (fn, ms, ...args) => {
+      const handle = setTimeout(fn, ms, ...args);
+      if (ms >= 1000 && typeof handle.unref === 'function') handle.unref();
+      return handle;
+    },
     clearTimeout,
     setInterval: () => 1,
     clearInterval: () => {},
@@ -415,7 +468,7 @@ await test('hook.js captures MediaSource audio chunks and enables download/fallb
       createElement: () => ({ style: {}, click() {}, remove() {} }),
     },
     window: {
-      location: { origin: 'https://gemini.google.com' },
+      location: { origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app' },
       postMessage(msg) { posted.push(msg); },
       addEventListener(type, fn) { if (type === 'message') messageListeners.push(fn); },
     },
@@ -442,6 +495,7 @@ await test('hook.js captures MediaSource audio chunks and enables download/fallb
   // Trigger download and verify assembled Blob size == 10 bytes.
   const evt = {
     source: sandbox.window,
+    origin: 'https://gemini.google.com',
     data: { channel: 'gemini-reader-timeline:v1', source: 'ui', type: 'DOWNLOAD' },
   };
   for (const fn of messageListeners) fn(evt);

@@ -5,41 +5,85 @@
   const { CONSTANTS, formatTime, formatSpeed } = GRT;
 
   const ICONS = {
-    sparkWave:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
-      '<path d="M2.5 6.5v3M5.25 4v8M8 2.5v11M10.75 4.8v6.4M13.5 6.8v2.4"/></svg>',
-    play:
-      '<svg viewBox="0 0 16 16" fill="currentColor">' +
-      '<path d="M4.2 2.8a.75.75 0 0 1 1.13-.65l8.1 4.95a.75.75 0 0 1 0 1.28l-8.1 4.95A.75.75 0 0 1 4.2 12.7V2.8Z"/></svg>',
-    pause:
-      '<svg viewBox="0 0 16 16" fill="currentColor">' +
-      '<rect x="3.5" y="2.5" width="3.2" height="11" rx="1.1"/>' +
-      '<rect x="9.3" y="2.5" width="3.2" height="11" rx="1.1"/></svg>',
-    replay:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
-      '<path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2"/><path d="M3 2.8v3.4h3.4"/></svg>',
-    back5:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
-      '<path d="M7.5 3.6 3.5 8l4 4.4"/><path d="M12.5 3.6 8.5 8l4 4.4"/></svg>',
-    fwd5:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
-      '<path d="M3.5 3.6 7.5 8l-4 4.4"/><path d="M8.5 3.6 12.5 8l-4 4.4"/></svg>',
-    download:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
-      '<path d="M8 2.5v7.6"/><path d="m4.8 7.3 3.2 3.2 3.2-3.2"/><path d="M2.8 12.8h10.4"/></svg>',
-    check:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
-      '<path d="m3.2 8.4 3.1 3.1 6.5-6.9"/></svg>',
-    minimize:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
-      '<path d="M3.5 8.5h9"/></svg>',
-    expand:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
-      '<path d="M9.5 3h3.5v3.5M6.5 13H3V9.5M13 3 9 7M3 13l4-4"/></svg>',
-    close:
-      '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
-      '<path d="m4 4 8 8M12 4l-8 8"/></svg>',
+    sparkWave: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round' },
+      nodes: [['path', { d: 'M2.5 6.5v3M5.25 4v8M8 2.5v11M10.75 4.8v6.4M13.5 6.8v2.4' }]],
+    },
+    play: {
+      attrs: { viewBox: '0 0 16 16', fill: 'currentColor' },
+      nodes: [['path', { d: 'M4.2 2.8a.75.75 0 0 1 1.13-.65l8.1 4.95a.75.75 0 0 1 0 1.28l-8.1 4.95A.75.75 0 0 1 4.2 12.7V2.8Z' }]],
+    },
+    pause: {
+      attrs: { viewBox: '0 0 16 16', fill: 'currentColor' },
+      nodes: [
+        ['rect', { x: '3.5', y: '2.5', width: '3.2', height: '11', rx: '1.1' }],
+        ['rect', { x: '9.3', y: '2.5', width: '3.2', height: '11', rx: '1.1' }],
+      ],
+    },
+    replay: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+      nodes: [
+        ['path', { d: 'M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2' }],
+        ['path', { d: 'M3 2.8v3.4h3.4' }],
+      ],
+    },
+    back5: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+      nodes: [
+        ['path', { d: 'M7.5 3.6 3.5 8l4 4.4' }],
+        ['path', { d: 'M12.5 3.6 8.5 8l4 4.4' }],
+      ],
+    },
+    fwd5: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+      nodes: [
+        ['path', { d: 'M3.5 3.6 7.5 8l-4 4.4' }],
+        ['path', { d: 'M8.5 3.6 12.5 8l-4 4.4' }],
+      ],
+    },
+    download: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+      nodes: [
+        ['path', { d: 'M8 2.5v7.6' }],
+        ['path', { d: 'm4.8 7.3 3.2 3.2 3.2-3.2' }],
+        ['path', { d: 'M2.8 12.8h10.4' }],
+      ],
+    },
+    check: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+      nodes: [['path', { d: 'm3.2 8.4 3.1 3.1 6.5-6.9' }]],
+    },
+    minimize: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round' },
+      nodes: [['path', { d: 'M3.5 8.5h9' }]],
+    },
+    expand: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' },
+      nodes: [['path', { d: 'M9.5 3h3.5v3.5M6.5 13H3V9.5M13 3 9 7M3 13l4-4' }]],
+    },
+    close: {
+      attrs: { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round' },
+      nodes: [['path', { d: 'm4 4 8 8M12 4l-8 8' }]],
+    },
   };
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  function createSvgIcon(iconName) {
+    const def = ICONS[iconName];
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    for (const [k, v] of Object.entries(def.attrs)) {
+      svg.setAttribute(k, v);
+    }
+    for (const [tag, attrs] of def.nodes) {
+      const child = document.createElementNS(SVG_NS, tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        child.setAttribute(k, v);
+      }
+      svg.appendChild(child);
+    }
+    return svg;
+  }
 
   function el(tag, className, attrs) {
     const node = document.createElement(tag);
@@ -52,10 +96,10 @@
     return node;
   }
 
-  function setIcon(node, svgMarkup) {
-    if (node.dataset.grtIcon === svgMarkup) return;
-    node.dataset.grtIcon = svgMarkup;
-    node.innerHTML = svgMarkup;
+  function setIcon(node, iconName) {
+    if (node.dataset.grtIcon === iconName) return;
+    node.dataset.grtIcon = iconName;
+    node.replaceChildren(createSvgIcon(iconName));
   }
 
   function clamp(val, min, max) {
@@ -144,7 +188,7 @@
     buildDom(shadow) {
       const root = el('div', 'grt-root grt-hidden', {
         role: 'region',
-        'aria-label': 'Gemini Listen audio controller',
+        'aria-label': 'Reader Timeline audio controller',
       });
       if (this.minimized) root.classList.add('grt-minimized');
 
@@ -156,9 +200,9 @@
       const titleGroup = el('div', 'grt-title-group');
       const statusDot = el('span', 'grt-status-dot');
       const brandIcon = el('span', 'grt-brand-icon');
-      brandIcon.innerHTML = ICONS.sparkWave;
+      brandIcon.appendChild(createSvgIcon('sparkWave'));
       const title = el('span', 'grt-title');
-      title.textContent = 'Gemini Listen';
+      title.textContent = 'Reader Timeline';
       const badge = el('span', 'grt-badge is-hidden');
       titleGroup.append(statusDot, brandIcon, title, badge);
 
@@ -169,21 +213,21 @@
         'aria-label': 'Download audio clip',
         title: 'Download audio clip',
       });
-      setIcon(downloadBtn, ICONS.download);
+      setIcon(downloadBtn, 'download');
 
       const minimizeBtn = el('button', 'grt-icon-btn', {
         type: 'button',
         'aria-label': 'Collapse player',
         title: 'Collapse player',
       });
-      setIcon(minimizeBtn, ICONS.minimize);
+      setIcon(minimizeBtn, 'minimize');
 
       const closeBtn = el('button', 'grt-icon-btn is-close', {
         type: 'button',
         'aria-label': 'Hide player',
         title: 'Hide player (reappears on next Listen)',
       });
-      setIcon(closeBtn, ICONS.close);
+      setIcon(closeBtn, 'close');
 
       headerActions.append(downloadBtn, minimizeBtn, closeBtn);
       header.append(titleGroup, headerActions);
@@ -226,7 +270,7 @@
         'aria-label': 'Replay from start',
         title: 'Replay from start',
       });
-      replayBtn.innerHTML = ICONS.replay;
+      replayBtn.appendChild(createSvgIcon('replay'));
 
       const backBtn = el('button', 'grt-ctrl-btn', {
         type: 'button',
@@ -234,7 +278,7 @@
         title: `Skip back ${CONSTANTS.SKIP_SECONDS}s (Alt+←)`,
       });
       const backIcon = el('span');
-      backIcon.innerHTML = ICONS.back5;
+      backIcon.appendChild(createSvgIcon('back5'));
       const backLbl = el('span');
       backLbl.textContent = `-${CONSTANTS.SKIP_SECONDS}s`;
       backBtn.append(backIcon, backLbl);
@@ -244,7 +288,7 @@
         'aria-label': 'Play',
         title: 'Play / Pause (Alt+Space)',
       });
-      setIcon(playBtn, ICONS.play);
+      setIcon(playBtn, 'play');
 
       const fwdBtn = el('button', 'grt-ctrl-btn', {
         type: 'button',
@@ -254,7 +298,7 @@
       const fwdLbl = el('span');
       fwdLbl.textContent = `+${CONSTANTS.SKIP_SECONDS}s`;
       const fwdIcon = el('span');
-      fwdIcon.innerHTML = ICONS.fwd5;
+      fwdIcon.appendChild(createSvgIcon('fwd5'));
       fwdBtn.append(fwdLbl, fwdIcon);
 
       transport.append(replayBtn, backBtn, playBtn, fwdBtn);
@@ -309,7 +353,7 @@
         'aria-label': 'Play',
         title: 'Play / Pause (Alt+Space)',
       });
-      setIcon(miniPlayBtn, ICONS.play);
+      setIcon(miniPlayBtn, 'play');
       const miniTime = el('span', 'grt-mini-time');
       miniTime.textContent = '0:00 / 0:00';
       const miniSpeed = el('span', 'grt-mini-speed');
@@ -319,17 +363,23 @@
         'aria-label': 'Expand player',
         title: 'Expand player',
       });
-      setIcon(miniExpandBtn, ICONS.expand);
+      setIcon(miniExpandBtn, 'expand');
       const miniCloseBtn = el('button', 'grt-icon-btn is-close', {
         type: 'button',
         'aria-label': 'Hide player',
         title: 'Hide player (reappears on next Listen)',
       });
-      setIcon(miniCloseBtn, ICONS.close);
+      setIcon(miniCloseBtn, 'close');
+
+      const statusLive = el('div', 'grt-sr-only', {
+        role: 'status',
+        'aria-live': 'polite',
+        'aria-atomic': 'true',
+      });
 
       miniBar.append(miniDot, miniPlayBtn, miniTime, miniSpeed, miniExpandBtn, miniCloseBtn);
 
-      root.append(header, body, miniBar);
+      root.append(header, body, miniBar, statusLive);
       shadow.appendChild(root);
 
       this.refs = {
@@ -360,6 +410,7 @@
         miniSpeed,
         miniExpandBtn,
         miniCloseBtn,
+        statusLive,
       };
 
       this.wireEvents();
@@ -371,6 +422,9 @@
       // Stop clicks/keydowns from confusing Gemini shortcuts when interacting inside player.
       r.root.addEventListener('mousedown', (e) => e.stopPropagation());
       r.root.addEventListener('click', (e) => e.stopPropagation());
+      r.root.addEventListener('keydown', (e) => {
+        if (!e.altKey && !e.ctrlKey && !e.metaKey) e.stopPropagation();
+      });
 
       r.playBtn.addEventListener('click', () => this.cb.onToggle());
       r.miniPlayBtn.addEventListener('click', () => this.cb.onToggle());
@@ -428,7 +482,7 @@
         startY = e.clientY;
         startRight = window.innerWidth - rect.right;
         startBottom = window.innerHeight - rect.bottom;
-        handle.setPointerCapture(e.pointerId);
+        try { handle.setPointerCapture(e.pointerId); } catch { /* ignore */ }
       });
 
       handle.addEventListener('pointermove', (e) => {
@@ -449,8 +503,11 @@
         this.isDraggingCard = false;
         activePointerId = null;
         try { handle.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
-        this.applyPosition();
-        this.cb.onPositionChange(this.position);
+        const clamped = this.applyPosition();
+        if (clamped) {
+          this.position = clamped;
+          this.cb.onPositionChange(clamped);
+        }
       };
 
       handle.addEventListener('pointerup', endDrag);
@@ -526,7 +583,7 @@
         activePointerId = e.pointerId;
         this.isDraggingScrub = true;
         scrubber.classList.add('is-dragging');
-        scrubber.setPointerCapture(e.pointerId);
+        try { scrubber.setPointerCapture(e.pointerId); } catch { /* ignore */ }
 
         const ratio = this.ratioFromPointer(e.clientX);
         this.scrubPreviewTime = this.timeFromRatio(ratio);
@@ -568,14 +625,31 @@
 
       scrubber.addEventListener('keydown', (e) => {
         if (!this.state.canSeek) return;
-        if (e.key === 'ArrowLeft') {
+        const scale = this.getTimelineScale();
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
           e.preventDefault();
           e.stopPropagation();
           this.cb.onSkip(-CONSTANTS.SKIP_SECONDS);
-        } else if (e.key === 'ArrowRight') {
+        } else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
           e.preventDefault();
           e.stopPropagation();
           this.cb.onSkip(CONSTANTS.SKIP_SECONDS);
+        } else if (e.key === 'PageDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.cb.onSkip(-CONSTANTS.SKIP_SECONDS * 2);
+        } else if (e.key === 'PageUp') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.cb.onSkip(CONSTANTS.SKIP_SECONDS * 2);
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.cb.onSeek(scale.seekMin || 0);
+        } else if (e.key === 'End' && scale.seekMax > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.cb.onSeek(scale.seekMax);
         }
       });
     }
@@ -592,14 +666,12 @@
       const desiredBottom = this.position ? this.position.bottom : CONSTANTS.DEFAULT_OFFSET_BOTTOM;
       const maxRight = Math.max(margin, window.innerWidth - width - margin);
       const maxBottom = Math.max(margin, window.innerHeight - height - margin);
-      const right = clamp(desiredRight, margin, maxRight);
-      const bottom = clamp(desiredBottom, margin, maxBottom);
+      const right = Math.round(clamp(desiredRight, margin, maxRight));
+      const bottom = Math.round(clamp(desiredBottom, margin, maxBottom));
 
-      root.style.right = `${Math.round(right)}px`;
-      root.style.bottom = `${Math.round(bottom)}px`;
-      if (this.position) {
-        this.position = { right: Math.round(right), bottom: Math.round(bottom) };
-      }
+      root.style.right = `${right}px`;
+      root.style.bottom = `${bottom}px`;
+      return { right, bottom };
     }
 
     updateState(nextState) {
@@ -629,18 +701,25 @@
         this.downloadFeedbackTimer = null;
       }
       if (ok) {
-        setIcon(btn, ICONS.check);
+        btn.classList.remove('is-error');
+        setIcon(btn, 'check');
         btn.classList.add('is-success');
         btn.setAttribute('title', 'Saved audio clip');
+        this.refs.statusLive.textContent = 'Audio clip saved.';
         this.downloadFeedbackTimer = setTimeout(() => {
-          setIcon(btn, ICONS.download);
+          setIcon(btn, 'download');
           btn.classList.remove('is-success');
           btn.setAttribute('title', 'Download audio clip');
           this.downloadFeedbackTimer = null;
         }, 1600);
       } else {
+        btn.classList.remove('is-success');
+        setIcon(btn, 'download');
+        btn.classList.add('is-error');
         btn.setAttribute('title', 'Could not download audio');
+        this.refs.statusLive.textContent = 'Could not download audio clip.';
         this.downloadFeedbackTimer = setTimeout(() => {
+          btn.classList.remove('is-error');
           btn.setAttribute('title', 'Download audio clip');
           this.downloadFeedbackTimer = null;
         }, 2000);
@@ -740,6 +819,7 @@
 
       r.scrubber.classList.toggle('is-disabled', !s.canSeek);
       r.scrubber.setAttribute('aria-disabled', s.canSeek ? 'false' : 'true');
+      r.scrubber.setAttribute('aria-valuemin', String(Math.round(scale.seekMin || 0)));
       r.scrubber.setAttribute('aria-valuemax', String(Math.round(scale.seekMax || scale.max || 0)));
       r.scrubber.setAttribute('aria-valuenow', String(Math.round(safeTime)));
       r.scrubber.setAttribute('aria-valuetext', `${curStr} of ${durStr}`);
@@ -779,7 +859,7 @@
       }
 
       // Play / Pause state
-      const playIcon = isPlaying ? ICONS.pause : ICONS.play;
+      const playIcon = isPlaying ? 'pause' : 'play';
       const playLabel = isPlaying ? 'Pause' : (s.ended ? 'Replay' : 'Play');
       setIcon(r.playBtn, playIcon);
       r.playBtn.setAttribute('aria-label', playLabel);
@@ -798,7 +878,7 @@
 
       // Download button
       r.downloadBtn.disabled = !s.canDownload;
-      if (!r.downloadBtn.classList.contains('is-success')) {
+      if (!r.downloadBtn.classList.contains('is-success') && !r.downloadBtn.classList.contains('is-error')) {
         r.downloadBtn.setAttribute(
           'title',
           s.canDownload ? 'Download audio clip' : 'Audio file not yet available for download'

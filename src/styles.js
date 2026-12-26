@@ -24,7 +24,7 @@
       --grt-border-strong: rgba(255, 255, 255, 0.14);
       --grt-text: #EDEDED;
       --grt-text-secondary: #A1A1AA;
-      --grt-text-muted: #71717A;
+      --grt-text-muted: #8E8E98;
       --grt-accent: #8AB4F8;
       --grt-accent-soft: rgba(138, 180, 248, 0.15);
       --grt-accent-border: rgba(138, 180, 248, 0.36);
@@ -70,8 +70,8 @@
     }
 
     .grt-root.grt-minimized {
-      width: auto;
-      min-width: 248px;
+      width: max-content;
+      min-width: 0;
       border-radius: 999px;
     }
 
@@ -223,6 +223,23 @@
     .grt-icon-btn.is-success {
       color: var(--grt-green);
       background: rgba(52, 211, 153, 0.12);
+    }
+
+    .grt-icon-btn.is-error {
+      color: #FCA5A5;
+      background: rgba(239, 68, 68, 0.14);
+    }
+
+    .grt-sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
     }
 
     .grt-icon-btn.is-close:hover:not(:disabled) {
@@ -629,6 +646,7 @@
       .grt-icon-btn,
       .grt-ctrl-btn,
       .grt-play-btn,
+      .grt-mini-play,
       .grt-speed-btn {
         transition: none !important;
         animation: none !important;

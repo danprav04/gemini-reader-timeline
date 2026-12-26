@@ -93,10 +93,13 @@
   function savePref(key, value) {
     if (hasChromeStorage()) {
       try {
+        const ignoreLastError = () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        };
         if (value === null || value === undefined) {
-          chrome.storage.local.remove(key);
+          chrome.storage.local.remove(key, ignoreLastError);
         } else {
-          chrome.storage.local.set({ [key]: value });
+          chrome.storage.local.set({ [key]: value }, ignoreLastError);
         }
         return;
       } catch {
@@ -227,7 +230,7 @@
     'keydown',
     (event) => {
       if (!lastState.hasClip || lastState.dismissed) return;
-      if (event.isComposing || event.keyCode === 229) return;
+      if (event.isComposing || event.key === 'Process') return;
       // Strictly Alt only (excludes Ctrl/Meta/Shift and AltGr on Hebrew/international layouts).
       if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       if (isEditableEventTarget(event)) return;
@@ -270,6 +273,7 @@
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
+    if (window.location.origin !== 'null' && event.origin && event.origin !== window.location.origin) return;
     const data = event.data;
     if (!data || typeof data !== 'object') return;
     if (data.channel !== CHANNEL || data.source !== SOURCE_HOOK) return;

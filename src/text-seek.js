@@ -246,7 +246,7 @@
 
     // Keep pauses sorted by mid time and within valid duration.
     const cleanPauses = pauses
-      .filter((p) => p && Number.isFinite(p.start) && Number.isFinite(p.end) && p.end > p.start && p.start > 0.15 && p.end < duration - 0.15)
+      .filter((p) => p && Number.isFinite(p.start) && Number.isFinite(p.end) && Number.isFinite(p.mid) && p.end > p.start && p.start > 0.15 && p.end < duration - 0.15)
       .sort((a, b) => a.mid - b.mid);
 
     if (cleanPauses.length === 0) return baseTime;
@@ -410,7 +410,7 @@
       if (INTERACTIVE_TAGS.has(tag)) return true;
       if (cur.isContentEditable) return true;
       const role = cur.getAttribute && cur.getAttribute('role');
-      if (role === 'button' || role === 'link' || role === 'textbox' || role === 'combobox') return true;
+      if (role === 'button' || role === 'link' || role === 'textbox' || role === 'searchbox' || role === 'combobox') return true;
       cur = cur.parentElement;
       depth += 1;
     }
@@ -557,7 +557,7 @@
         this.rectsLayer.appendChild(box);
       }
 
-      const clampedX = Math.max(48, Math.min(window.innerWidth - 48, anchorX));
+      const clampedX = Math.max(76, Math.min(window.innerWidth - 76, anchorX));
       const clampedY = Math.max(30, anchorY - 10);
       this.label.textContent = text;
       this.pill.style.left = `${Math.round(clampedX)}px`;
@@ -586,8 +586,24 @@
       this.cachedMap = null;
       this.cachedContainer = null;
       this.cachedAtMs = 0;
+      this.hoverRafId = null;
 
       this.wireListeners();
+    }
+
+    scheduleHoverUpdate() {
+      if (this.hoverRafId !== null) return;
+      const run = () => {
+        this.hoverRafId = null;
+        if (this.altHeld && this.lastPointer) {
+          this.updateHover(this.lastPointer.x, this.lastPointer.y);
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        this.hoverRafId = requestAnimationFrame(run);
+      } else {
+        run();
+      }
     }
 
     setPauses(clipId, pauses) {
@@ -776,7 +792,7 @@
           this.altHeld = false;
         }
         if (this.altHeld) {
-          this.updateHover(event.clientX, event.clientY);
+          this.scheduleHoverUpdate();
         } else {
           this.overlay.hide();
         }
@@ -784,7 +800,7 @@
 
       window.addEventListener('scroll', () => {
         if (this.altHeld && this.lastPointer) {
-          this.updateHover(this.lastPointer.x, this.lastPointer.y);
+          this.scheduleHoverUpdate();
         }
       }, { passive: true, capture: true });
 

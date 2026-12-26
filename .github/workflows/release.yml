@@ -91,7 +91,7 @@ jobs:
           rm -rf "${STAGE}" "${DIST}"
           mkdir -p "${STAGE}" "${DIST}"
 
-          cp -a manifest.json icons src "${STAGE}/"
+          cp -a manifest.json icons src popup "${STAGE}/"
           if find "${STAGE}" \( -name '*.pem' -o -name '.env' -o -name '.env.*' \) | grep -q .; then
             echo "::error::Forbidden secret/key file found in staged extension files."
             exit 1
@@ -142,12 +142,16 @@ jobs:
             exit 1
           fi
 
-          (cd "${DIST}" && sha256sum "${CRX_NAME}" "${ZIP_NAME}" update.xml > SHA256SUMS.txt)
+          node scripts/pack-cws.mjs
+          CWS_ZIP_NAME="reader-timeline-for-gemini-cws-${VERSION}.zip"
+
+          (cd "${DIST}" && sha256sum "${CRX_NAME}" "${ZIP_NAME}" "${CWS_ZIP_NAME}" update.xml > SHA256SUMS.txt)
           cat "${DIST}/SHA256SUMS.txt"
 
           echo "extension_id=${EXT_ID}" >> "${GITHUB_OUTPUT}"
           echo "crx_name=${CRX_NAME}" >> "${GITHUB_OUTPUT}"
           echo "zip_name=${ZIP_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "cws_zip_name=${CWS_ZIP_NAME}" >> "${GITHUB_OUTPUT}"
           echo "codebase_url=${CODEBASE_URL}" >> "${GITHUB_OUTPUT}"
 
       - name: Publish GitHub Release
@@ -158,17 +162,19 @@ jobs:
           EXT_ID: ${{ steps.pack.outputs.extension_id }}
           CRX_NAME: ${{ steps.pack.outputs.crx_name }}
           ZIP_NAME: ${{ steps.pack.outputs.zip_name }}
+          CWS_ZIP_NAME: ${{ steps.pack.outputs.cws_zip_name }}
           CODEBASE_URL: ${{ steps.pack.outputs.codebase_url }}
         run: |
           set -euo pipefail
           UPDATE_XML_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/update.xml"
           cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
-          **Gemini Reader Timeline ${TAG}** (Chrome Extension v${VERSION})
+          **Reader Timeline for Gemini ${TAG}** (Chrome Extension v${VERSION})
 
           - Extension ID: \`${EXT_ID}\`
           - Update XML URL: \`${UPDATE_XML_URL}\`
           - CRX3 Package: \`${CRX_NAME}\`
-          - Unpacked ZIP: \`${ZIP_NAME}\`
+          - Self-hosted ZIP (with \`update_url\`): \`${ZIP_NAME}\`
+          - Chrome Web Store ZIP (no \`update_url\`): \`${CWS_ZIP_NAME}\`
           - Checksums: \`SHA256SUMS.txt\`
           EOF
 
