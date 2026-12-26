@@ -42,8 +42,8 @@ FEATURES
 - Resilient playback: Keeps an in-tab memory copy of the active Listen clip so pause, resume, scrub, replay, and download keep working even if the page resets its audio element or revokes its blob URL.
 - Streaming-safe timeline: Displays elapsed time and live range when duration is unknown, constraining seeking safely to the seekable window.
 - Transport controls: Play / Pause, -5s, +5s, and Replay from start.
-- Speed pills: Quick toggles for 0.75x, 1x, 1.25x, 1.5x, 1.75x, and 2x with pitch preservation, synced across tabs and saved locally.
-- Clip download: One-click download of the active Listen audio clip to your computer (auto-detects .mp3, .wav, .ogg, .webm, .m4a, or .flac).
+- Speed pills: Quick toggles from 0.75x to 2x with pitch preservation, synced across tabs and saved locally.
+- Clip download: One-click download of the active Listen clip to your computer in its original format.
 - Unobtrusive floating UI: Rendered inside a closed Shadow DOM card in the bottom-right corner. Draggable (double-click header to reset), collapsible to a compact pill, and dismissible.
 
 KEYBOARD SHORTCUTS
