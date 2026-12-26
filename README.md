@@ -31,7 +31,12 @@ Active **only** when a Listen clip is loaded (not dismissed) and focus is **not*
 | `Alt + [` | Decrease playback speed |
 | `Alt + ]` | Increase playback speed |
 
-## Install Unpacked (`chrome://extensions`)
+## Install
+
+- **Chrome Web Store (recommended):** [Install Reader Timeline for Gemini](https://chromewebstore.google.com/detail/bacajkifbejndmihjbnjbfdeocapkoed)
+- **Self-hosted / GitHub Releases:** Download the latest release from [GitHub Releases](https://github.com/danprav04/gemini-reader-timeline/releases).
+
+### Install Unpacked (`chrome://extensions`)
 
 1. Download or clone this repository (no build step required).
 2. Open `chrome://extensions` in Chrome.
@@ -70,7 +75,8 @@ docs/CHROME_WEB_STORE.md      Copy-paste submission kit for the Chrome Web Store
 tests/verify.mjs              Zero-dependency unit & static checks
 .github/
   scripts/pack-crx3.mjs       Zero-dependency CRX3 packer
-  workflows/release.yml       Automated signed CRX3 + update.xml + CWS ZIP release pipeline
+  scripts/publish-cws-v2.mjs  Zero-dependency Chrome Web Store API v2 uploader & publisher
+  workflows/release.yml       Automated signed CRX3 + update.xml + CWS API v2 release pipeline
 ```
 
 ## Permissions & Privacy

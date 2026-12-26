@@ -122,3 +122,30 @@ node scripts/pack-cws.mjs
 1. Confirm `node tests/verify.mjs` passes with zero errors and exits immediately.
 2. Unzip `dist-release/reader-timeline-for-gemini-cws-<version>.zip` to a temp folder, load it unpacked in `chrome://extensions`, and verify zero warnings/errors in the Extensions console.
 3. Click the toolbar icon on both a non-Gemini tab and `gemini.google.com` (logged out and logged in) to confirm zero broken states.
+
+---
+
+## 7. Automated Releases via GitHub Actions (CWS API v2)
+
+[`.github/workflows/release.yml`](../.github/workflows/release.yml) automatically uploads the CWS ZIP (no `update_url`) and submits it for review via [`.github/scripts/publish-cws-v2.mjs`](../.github/scripts/publish-cws-v2.mjs) on every `v*` tag push (or manual `workflow_dispatch`) once configured.
+
+> Until the `CWS_SERVICE_ACCOUNT_KEY` secret is added, the workflow safely skips the CWS upload step with a notice and still publishes the GitHub Release assets normally.
+
+### One-Time Setup (~2 minutes)
+
+1. **Google Cloud Console:**
+   - Open/create a Google Cloud project and enable the **Chrome Web Store API**.
+   - Go to **IAM & Admin → Service Accounts** → create a service account.
+   - Open the service account → **Keys → Add Key → Create new key → JSON** and download the `.json` file.
+2. **Chrome Web Store Developer Dashboard:**
+   - Open **Account** settings and add the service account's `client_email` to grant it publishing access to your publisher profile (`4982ddc0-0120-4785-8f89-b3f00ec875e8`).
+3. **GitHub Repository Secrets:**
+   - Go to **Settings → Secrets and variables → Actions → New repository secret**.
+   - Name: `CWS_SERVICE_ACCOUNT_KEY`
+   - Value: paste the entire contents of the downloaded `.json` key file.
+   - *(Optional repository variables `CWS_PUBLISHER_ID` and `CWS_ITEM_ID` override the defaults baked into `release.yml`.)*
+
+### Releasing a New Version
+
+1. Bump `"version"` in `manifest.json` (and run `node tests/verify.mjs`).
+2. Commit, tag `v<version>`, and push the tag — GitHub Actions tests, builds the signed CRX3 + self-hosted ZIP + CWS ZIP, creates the GitHub Release, uploads the CWS ZIP via API v2, polls until processing finishes, and submits it for review (`DEFAULT_PUBLISH` by default, or choose `STAGED_PUBLISH` via manual `workflow_dispatch`).

@@ -10,6 +10,19 @@ on:
         description: 'Optional release tag override (defaults to v<manifest.version>)'
         required: false
         type: string
+      publish_cws:
+        description: 'Upload and submit to Chrome Web Store API v2 (requires CWS_SERVICE_ACCOUNT_KEY secret)'
+        required: false
+        default: true
+        type: boolean
+      cws_publish_type:
+        description: 'Chrome Web Store publish mode'
+        required: false
+        default: DEFAULT_PUBLISH
+        type: choice
+        options:
+          - DEFAULT_PUBLISH
+          - STAGED_PUBLISH
 
 permissions:
   contents: write
@@ -200,6 +213,26 @@ jobs:
             echo "| \`crx_url\` | \`${CODEBASE_URL}\` |"
             echo "| \`icon_url\` | \`https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/icons/icon-128.png\` |"
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload and submit to Chrome Web Store (API v2)
+        if: github.event_name == 'push' || inputs.publish_cws != false
+        env:
+          CWS_SERVICE_ACCOUNT_KEY: ${{ secrets.CWS_SERVICE_ACCOUNT_KEY }}
+          CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID || '4982ddc0-0120-4785-8f89-b3f00ec875e8' }}
+          CWS_ITEM_ID: ${{ vars.CWS_ITEM_ID || 'bacajkifbejndmihjbnjbfdeocapkoed' }}
+          CWS_PUBLISH_TYPE: ${{ inputs.cws_publish_type || 'DEFAULT_PUBLISH' }}
+          CWS_ZIP_NAME: ${{ steps.pack.outputs.cws_zip_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CWS_SERVICE_ACCOUNT_KEY}" ]; then
+            echo "::notice::Skipping Chrome Web Store API v2 publish — add secret CWS_SERVICE_ACCOUNT_KEY in repository settings to enable automated CWS uploads."
+            exit 0
+          fi
+          node .github/scripts/publish-cws-v2.mjs \
+            --zip "dist-release/${CWS_ZIP_NAME}" \
+            --publisher-id "${CWS_PUBLISHER_ID}" \
+            --item-id "${CWS_ITEM_ID}" \
+            --publish-type "${CWS_PUBLISH_TYPE}"
 
       - name: Cleanup signing key
         if: always()
