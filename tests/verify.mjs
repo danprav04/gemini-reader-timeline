@@ -1,0 +1,458 @@
+/**
+ * Zero-dependency unit & static verification tests for Gemini Reader Timeline.
+ * Run: node tests/verify.mjs
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+let passed = 0;
+
+async function test(name, fn) {
+  await fn();
+  passed += 1;
+  console.log(`PASS  ${name}`);
+}
+
+await test('manifest.json is valid MV3 and strictly scoped to gemini.google.com', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.manifest_version, 3);
+  assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
+  assert.deepEqual(manifest.permissions, ['storage']);
+  assert.equal(manifest.host_permissions, undefined);
+  assert.equal(manifest.web_accessible_resources, undefined);
+
+  assert.equal(manifest.content_scripts.length, 2);
+  const [mainCs, isoCs] = manifest.content_scripts;
+  assert.deepEqual(mainCs.matches, ['https://gemini.google.com/*']);
+  assert.equal(mainCs.world, 'MAIN');
+  assert.equal(mainCs.run_at, 'document_start');
+  assert.equal(mainCs.all_frames, false);
+
+  assert.deepEqual(isoCs.matches, ['https://gemini.google.com/*']);
+  assert.equal(isoCs.world, 'ISOLATED');
+  assert.equal(isoCs.run_at, 'document_start');
+  assert.equal(isoCs.all_frames, false);
+
+  for (const script of [...mainCs.js, ...isoCs.js]) {
+    assert.ok(fs.existsSync(path.join(ROOT, script)), `Missing script: ${script}`);
+  }
+  for (const iconPath of Object.values(manifest.icons)) {
+    const full = path.join(ROOT, iconPath);
+    assert.ok(fs.existsSync(full), `Missing icon: ${iconPath}`);
+    const sig = fs.readFileSync(full).subarray(0, 8);
+    assert.deepEqual(sig, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), `Invalid PNG: ${iconPath}`);
+  }
+});
+
+await test('all JS files parse with zero syntax errors', () => {
+  for (const rel of ['src/hook.js', 'src/constants.js', 'src/styles.js', 'src/player.js', 'src/content.js']) {
+    const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    new vm.Script(code, { filename: rel });
+  }
+});
+
+await test('player.js every this.refs/r.* property is registered in this.refs', () => {
+  const code = fs.readFileSync(path.join(ROOT, 'src/player.js'), 'utf8');
+  const refsBlock = /this\.refs\s*=\s*\{([\s\S]*?)\};/.exec(code);
+  assert.ok(refsBlock, 'Could not find this.refs object literal');
+  const keys = new Set(
+    refsBlock[1]
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => s.split(':')[0].trim()),
+  );
+  const used = new Set();
+  for (const m of code.matchAll(/\b(?:r|this\.refs)\.([A-Za-z0-9_]+)/g)) {
+    used.add(m[1]);
+  }
+  const missing = [...used].filter((k) => !keys.has(k));
+  assert.deepEqual(missing, [], `Missing keys in this.refs: ${missing.join(', ')}`);
+});
+
+await test('constants.js formats timestamps and playback speeds cleanly', () => {
+  const ctx = { globalThis: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  const { formatTime, formatSpeed, CONSTANTS } = ctx.globalThis.__GRT;
+  assert.equal(formatTime(0), '0:00');
+  assert.equal(formatTime(5.9), '0:05');
+  assert.equal(formatTime(42), '0:42');
+  assert.equal(formatTime(135), '2:15');
+  assert.equal(formatTime(3661), '1:01:01');
+  assert.equal(formatTime(NaN), '0:00');
+  assert.equal(formatTime(Infinity), '0:00');
+  assert.equal(formatTime(-10), '0:00');
+  assert.equal(formatSpeed(0.75), '0.75×');
+  assert.equal(formatSpeed(1), '1×');
+  assert.equal(formatSpeed(1.5), '1.5×');
+  assert.equal(formatSpeed(2), '2×');
+  assert.deepEqual(Array.from(CONSTANTS.SPEEDS), [0.75, 1, 1.25, 1.5, 1.75, 2]);
+});
+
+await test('hook.js captures detached audio, clones blobs, survives revokeObjectURL and src wipe, handles Infinity duration', async () => {
+  const posted = [];
+  const messageListeners = [];
+  const createdUrls = [];
+  const revokedUrls = [];
+  let urlSeq = 0;
+
+  class FakeTimeRanges {
+    constructor(ranges = []) {
+      this._ranges = ranges;
+    }
+    get length() { return this._ranges.length; }
+    start(i) { return this._ranges[i][0]; }
+    end(i) { return this._ranges[i][1]; }
+  }
+
+  class FakeHTMLMediaElement {
+    constructor(tagName) {
+      this.tagName = tagName;
+      this.src = '';
+      this.currentSrc = '';
+      this.srcObject = null;
+      this.currentTime = 0;
+      this.duration = NaN;
+      this.paused = true;
+      this.ended = false;
+      this.seeking = false;
+      this.playbackRate = 1;
+      this.preservesPitch = false;
+      this.readyState = 4;
+      this.buffered = new FakeTimeRanges();
+      this.seekable = new FakeTimeRanges();
+      this._listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      list.push(fn);
+      this._listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      this._listeners.set(type, list.filter((f) => f !== fn));
+    }
+    dispatch(type) {
+      for (const fn of (this._listeners.get(type) || []).slice()) fn();
+    }
+    load() {
+      if (this.src || this.currentSrc) {
+        this.currentSrc = this.src || this.currentSrc;
+        this.readyState = 4;
+        this.dispatch('loadedmetadata');
+      }
+    }
+    querySelector() { return null; }
+  }
+
+  const playCalls = [];
+  FakeHTMLMediaElement.prototype.play = function () {
+    playCalls.push(this);
+    if (!this.src && !this.currentSrc) {
+      return Promise.reject(Object.assign(new Error('no src'), { name: 'NotSupportedError' }));
+    }
+    this.paused = false;
+    this.dispatch('play');
+    return Promise.resolve();
+  };
+  FakeHTMLMediaElement.prototype.pause = function () {
+    this.paused = true;
+    this.dispatch('pause');
+  };
+
+  class FakeHTMLAudioElement extends FakeHTMLMediaElement {
+    constructor(src) {
+      super('AUDIO');
+      if (src) {
+        this.src = src;
+        this.currentSrc = src;
+      }
+    }
+  }
+
+  class FakeHTMLVideoElement extends FakeHTMLMediaElement {
+    constructor() { super('VIDEO'); }
+  }
+
+  class FakeURL {
+    static createObjectURL(obj) {
+      const u = `blob:https://gemini.google.com/fake-${++urlSeq}`;
+      createdUrls.push({ url: u, obj });
+      return u;
+    }
+    static revokeObjectURL(url) {
+      revokedUrls.push(url);
+    }
+  }
+
+  class FakeSourceBuffer {}
+  FakeSourceBuffer.prototype.appendBuffer = function () {};
+  class FakeMediaSource {
+    addSourceBuffer() { return new FakeSourceBuffer(); }
+    endOfStream() {}
+  }
+
+  const sandbox = {
+    HTMLMediaElement: FakeHTMLMediaElement,
+    HTMLAudioElement: FakeHTMLAudioElement,
+    Audio: FakeHTMLAudioElement,
+    URL: FakeURL,
+    Blob,
+    MediaSource: FakeMediaSource,
+    SourceBuffer: FakeSourceBuffer,
+    ArrayBuffer,
+    Uint8Array,
+    atob,
+    fetch: async () => ({ ok: false }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    document: {
+      body: { appendChild() {} },
+      documentElement: { appendChild() {} },
+      createElement: () => ({ style: {}, click() {}, remove() {} }),
+    },
+    window: {
+      location: { origin: 'https://gemini.google.com' },
+      postMessage(msg) { posted.push(msg); },
+      addEventListener(type, fn) {
+        if (type === 'message') messageListeners.push(fn);
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/hook.js'), 'utf8'), sandbox);
+
+  const sendCmd = (cmd) => {
+    const evt = {
+      source: sandbox.window,
+      data: Object.assign({ channel: 'gemini-reader-timeline:v1', source: 'ui' }, cmd),
+    };
+    for (const fn of messageListeners) fn(evt);
+  };
+  const lastState = () => [...posted].reverse().find((m) => m.type === 'STATE');
+
+  // 0. Ignore <video> elements completely.
+  const vid = new FakeHTMLVideoElement();
+  vid.src = 'https://gemini.google.com/anim.mp4';
+  vid.currentSrc = vid.src;
+  await vid.play();
+  assert.equal(lastState(), undefined, 'video should not be captured');
+
+  // 1. Set persisted speed before Listen starts.
+  sendCmd({ type: 'PING', playbackRate: 1.5 });
+  assert.equal(lastState().hasClip, false);
+  assert.equal(lastState().playbackRate, 1.5);
+
+  // 2. Skip caching image blobs.
+  const imgUrl = sandbox.URL.createObjectURL(new Blob(['png'], { type: 'image/png' }));
+  assert.ok(imgUrl.startsWith('blob:'));
+
+  // 3. Create audio blob, play detached Audio, verify speed + preservesPitch applied.
+  const fakeMp3 = new Blob([new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0, 1, 2, 3])], { type: 'audio/mpeg' });
+  const geminiBlobUrl = sandbox.URL.createObjectURL(fakeMp3);
+  assert.equal(createdUrls.length, 2); // img + gemini audio
+
+  const detachedAudio = new FakeHTMLAudioElement(geminiBlobUrl);
+  detachedAudio.duration = 135;
+  detachedAudio.buffered = new FakeTimeRanges([[0, 80]]);
+  detachedAudio.seekable = new FakeTimeRanges([[0, 135]]);
+  await detachedAudio.play();
+
+  assert.equal(detachedAudio.playbackRate, 1.5);
+  assert.equal(detachedAudio.preservesPitch, true);
+  // Hook should have created its own private fallback object URL immediately!
+  assert.equal(createdUrls.length, 3, 'private fallback URL must be minted');
+  const privateFallbackUrl = createdUrls[2].url;
+  assert.notEqual(privateFallbackUrl, geminiBlobUrl);
+
+  // 4. Advance playback and seek +5s.
+  detachedAudio.currentTime = 42;
+  detachedAudio.dispatch('timeupdate');
+  assert.equal(lastState().currentTime, 42);
+  assert.equal(lastState().duration, 135);
+  assert.equal(lastState().canDownload, true);
+
+  sendCmd({ type: 'SKIP', delta: 5 });
+  assert.equal(detachedAudio.currentTime, 47);
+
+  // 5. Gemini revokes its blob URL and tears down its audio element
+  //    (including stale currentSrc / src="" resolving to page URL during load()).
+  sandbox.URL.revokeObjectURL(geminiBlobUrl);
+  assert.ok(revokedUrls.includes(geminiBlobUrl));
+  detachedAudio.getAttribute = (name) => (name === 'src' ? '' : null);
+  detachedAudio.src = 'https://gemini.google.com/app';
+  // Keep currentSrc momentarily stale to mirror Chromium's async reset during load().
+  detachedAudio.load();
+  detachedAudio.currentSrc = '';
+  detachedAudio.currentTime = 0;
+  detachedAudio.duration = NaN;
+  detachedAudio.dispatch('emptied');
+
+  const afterTeardown = lastState();
+  assert.equal(afterTeardown.liveDead, true);
+  assert.equal(afterTeardown.canResume, true);
+  assert.equal(afterTeardown.currentTime, 47, 'lastTime must NOT reset to 0 on emptied');
+  assert.equal(afterTeardown.duration, 135, 'lastDuration must NOT reset to NaN on emptied');
+
+  // 6. Resume from exact preserved timestamp using private fallback Audio!
+  const beforeFallbackCount = playCalls.length;
+  sendCmd({ type: 'PLAY' });
+  await Promise.resolve();
+  assert.equal(playCalls.length, beforeFallbackCount + 1);
+  const fallbackAudio = playCalls[playCalls.length - 1];
+  assert.notEqual(fallbackAudio, detachedAudio);
+  assert.equal(fallbackAudio.src, privateFallbackUrl);
+  assert.equal(fallbackAudio.currentTime, 47);
+  assert.equal(fallbackAudio.playbackRate, 1.5);
+  assert.equal(fallbackAudio.preservesPitch, true);
+  assert.equal(lastState().isFallback, true);
+
+  // 6b. Pause & Replay from start on fallback audio.
+  sendCmd({ type: 'PAUSE' });
+  assert.equal(fallbackAudio.paused, true);
+  sendCmd({ type: 'REPLAY' });
+  assert.equal(fallbackAudio.currentTime, 0);
+  assert.equal(fallbackAudio.paused, false);
+
+  // 7. Streaming Infinity duration constrains seeking strictly to seekable.
+  const streamAudio = new FakeHTMLAudioElement('https://gemini.google.com/stream.mp3');
+  streamAudio.duration = Infinity;
+  streamAudio.seekable = new FakeTimeRanges([[0, 22.5]]);
+  streamAudio.currentTime = 12;
+  await streamAudio.play();
+
+  const streamState = lastState();
+  assert.equal(streamState.durationIsFinite, false);
+  assert.equal(streamState.durationIsInfinity, true);
+  assert.equal(streamState.isStream, true);
+  assert.equal(streamState.seekableEnd, 22.5);
+  assert.equal(streamState.canSeek, true);
+
+  sendCmd({ type: 'SEEK', time: 999 });
+  assert.equal(streamAudio.currentTime, 22.5, 'must constrain streaming seek to seekableEnd');
+
+  // 8. Infinity duration with empty seekable disables seeking gracefully.
+  streamAudio.seekable = new FakeTimeRanges([]);
+  streamAudio.dispatch('progress');
+  assert.equal(lastState().canSeek, false);
+});
+
+await test('hook.js captures MediaSource audio chunks and enables download/fallback', async () => {
+  const posted = [];
+  const messageListeners = [];
+  const created = [];
+  let urlSeq = 0;
+
+  class FakeMediaSource {
+    addSourceBuffer() { return new FakeSourceBuffer(); }
+    endOfStream() {}
+  }
+  class FakeSourceBuffer {}
+  FakeSourceBuffer.prototype.appendBuffer = function () {};
+  class FakeHTMLMediaElement {
+    constructor() {
+      this.tagName = 'AUDIO';
+      this.src = '';
+      this.currentSrc = '';
+      this.currentTime = 0;
+      this.duration = Infinity;
+      this.paused = true;
+      this.ended = false;
+      this.playbackRate = 1;
+      this.preservesPitch = false;
+      this.readyState = 2;
+      this.buffered = { length: 0 };
+      this.seekable = { length: 0 };
+    }
+    addEventListener() {}
+    removeEventListener() {}
+    load() {
+      if (this.src || this.currentSrc) {
+        this.currentSrc = this.src || this.currentSrc;
+        this.readyState = 4;
+        this.dispatch('loadedmetadata');
+      }
+    }
+    querySelector() { return null; }
+  }
+  FakeHTMLMediaElement.prototype.play = function () { this.paused = false; return Promise.resolve(); };
+  FakeHTMLMediaElement.prototype.pause = function () { this.paused = true; };
+
+  const sandbox = {
+    HTMLMediaElement: FakeHTMLMediaElement,
+    HTMLAudioElement: FakeHTMLMediaElement,
+    Audio: FakeHTMLMediaElement,
+    URL: {
+      createObjectURL(obj) {
+        const u = `blob:https://gemini.google.com/mse-${++urlSeq}`;
+        created.push({ u, obj });
+        return u;
+      },
+      revokeObjectURL() {},
+    },
+    Blob,
+    MediaSource: FakeMediaSource,
+    SourceBuffer: FakeSourceBuffer,
+    ArrayBuffer,
+    Uint8Array,
+    atob,
+    fetch: async () => ({ ok: false }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    document: {
+      body: { appendChild() {} },
+      documentElement: { appendChild() {} },
+      createElement: () => ({ style: {}, click() {}, remove() {} }),
+    },
+    window: {
+      location: { origin: 'https://gemini.google.com' },
+      postMessage(msg) { posted.push(msg); },
+      addEventListener(type, fn) { if (type === 'message') messageListeners.push(fn); },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/hook.js'), 'utf8'), sandbox);
+
+  const ms = new FakeMediaSource();
+  const mseUrl = sandbox.URL.createObjectURL(ms);
+  const sb = ms.addSourceBuffer('audio/webm; codecs=opus');
+  const audio = new FakeHTMLMediaElement();
+  audio.src = mseUrl;
+  audio.currentSrc = mseUrl;
+  await audio.play();
+
+  sb.appendBuffer(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2]));
+  sb.appendBuffer(new Uint8Array([3, 4, 5, 6]).buffer);
+  ms.endOfStream();
+
+  const state = [...posted].reverse().find((m) => m.type === 'STATE');
+  assert.equal(state.canDownload, true);
+  assert.equal(state.mimeType, 'audio/webm');
+
+  // Trigger download and verify assembled Blob size == 10 bytes.
+  const evt = {
+    source: sandbox.window,
+    data: { channel: 'gemini-reader-timeline:v1', source: 'ui', type: 'DOWNLOAD' },
+  };
+  for (const fn of messageListeners) fn(evt);
+  await new Promise((r) => setTimeout(r, 30));
+
+  const dl = posted.find((m) => m.type === 'DOWNLOAD_RESULT');
+  assert.equal(dl?.ok, true);
+  assert.match(dl.filename, /^gemini-listen-\d{4}-\d{2}-\d{2}-\d{6}\.webm$/);
+  const blobs = created.filter((c) => c.obj instanceof Blob);
+  assert.ok(blobs.length >= 1);
+  assert.equal(blobs[blobs.length - 1].obj.size, 10);
+});
+
+console.log(`\nAll ${passed} checks passed.`);
