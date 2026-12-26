@@ -524,9 +524,10 @@
     /* Footer shortcut hints */
     .grt-hint-row {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: center;
-      gap: 8px;
+      gap: 6px 8px;
       font-size: 10px;
       color: var(--grt-text-muted);
       letter-spacing: 0.01em;

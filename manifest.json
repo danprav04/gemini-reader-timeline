@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Gemini Reader Timeline",
-  "version": "1.0.0",
-  "description": "Adds a floating dark-mode audio controller with a scrubbable timeline, speed controls, keyboard shortcuts, and clip download to Gemini's native Listen audio.",
+  "version": "1.1.0",
+  "description": "Adds a floating dark-mode audio controller with a scrubbable timeline, Alt+Click text seeking, speed controls, shortcuts, and clip download to Gemini's native Listen audio.",
   "minimum_chrome_version": "116",
   "permissions": [
     "storage"
@@ -41,6 +41,7 @@
         "src/constants.js",
         "src/styles.js",
         "src/player.js",
+        "src/text-seek.js",
         "src/content.js"
       ],
       "run_at": "document_start",

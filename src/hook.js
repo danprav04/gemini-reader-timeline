@@ -28,6 +28,7 @@
   const MAX_BLOB_CACHE_BYTES = 64 * 1024 * 1024; // 64 MB total LRU cap
   const MAX_MSE_ENTRIES = 8;
   const MAX_MSE_BYTES = 64 * 1024 * 1024; // 64 MB per MediaSource stream
+  const MAX_PAUSE_ANALYZE_BYTES = 12 * 1024 * 1024; // 12 MB cap for local pause detection
   const TICK_INTERVAL_MS = 180;
   const TINY_UNLOCK_DATA_URL_BYTES = 256;
 
@@ -807,6 +808,125 @@
     }
   }
 
+  function extractPausesFromAudioBuffer(decoded) {
+    if (!decoded || !decoded.duration || decoded.numberOfChannels <= 0) return [];
+    const sr = decoded.sampleRate;
+    const totalSamples = decoded.length;
+    const winSamples = Math.max(1, Math.floor(sr * 0.02)); // 20ms RMS window
+    const numFrames = Math.floor(totalSamples / winSamples);
+    if (numFrames < 20) return [];
+
+    const chCount = decoded.numberOfChannels;
+    const channels = [];
+    for (let c = 0; c < chCount; c++) {
+      channels.push(decoded.getChannelData(c));
+    }
+
+    const rms = new Float32Array(numFrames);
+    for (let f = 0; f < numFrames; f++) {
+      const start = f * winSamples;
+      let sumSq = 0;
+      for (let i = 0; i < winSamples; i++) {
+        let s = 0;
+        for (let c = 0; c < chCount; c++) s += channels[c][start + i];
+        s /= chCount;
+        sumSq += s * s;
+      }
+      rms[f] = Math.sqrt(sumSq / winSamples);
+    }
+
+    // Adaptive speech energy threshold from 85th percentile RMS.
+    const sampleStep = Math.max(1, Math.floor(numFrames / 400));
+    const sampled = [];
+    for (let f = 0; f < numFrames; f += sampleStep) sampled.push(rms[f]);
+    sampled.sort((a, b) => a - b);
+    const p85 = sampled[Math.floor(sampled.length * 0.85)] || 0;
+    if (p85 <= 0.002) return [];
+    const threshold = Math.max(0.006, Math.min(0.032, p85 * 0.11));
+
+    const frameSec = winSamples / sr;
+    const minSilenceFrames = Math.ceil(0.14 / frameSec);
+    const maxBlipFrames = Math.floor(0.06 / frameSec);
+    const pauses = [];
+
+    let runStart = -1;
+    let blipCount = 0;
+    for (let f = 0; f < numFrames; f++) {
+      if (rms[f] < threshold) {
+        if (runStart === -1) runStart = f;
+        blipCount = 0;
+      } else if (runStart !== -1) {
+        blipCount += 1;
+        if (blipCount > maxBlipFrames) {
+          const runEnd = f - blipCount + 1;
+          if (runEnd - runStart >= minSilenceFrames) {
+            const start = runStart * frameSec;
+            const end = runEnd * frameSec;
+            if (start > 0.15 && end < decoded.duration - 0.15) {
+              pauses.push({ start, end, mid: (start + end) * 0.5 });
+            }
+          }
+          runStart = -1;
+          blipCount = 0;
+        }
+      }
+    }
+
+    // Keep up to 160 longest pauses, returned sorted by mid timestamp.
+    if (pauses.length > 160) {
+      pauses.sort((a, b) => (b.end - b.start) - (a.end - a.start));
+      pauses.length = 160;
+      pauses.sort((a, b) => a.mid - b.mid);
+    }
+    return pauses;
+  }
+
+  function postPauses(clip) {
+    if (!clip || !Array.isArray(clip.pauses) || clip.pauses.length === 0) return;
+    postToUi({
+      type: 'PAUSES',
+      source: SOURCE_HOOK,
+      channel: CHANNEL,
+      clipId: clip.id,
+      duration: clip.pausesDuration || null,
+      pauses: clip.pauses,
+    });
+  }
+
+  function analyzeClipPauses(clip) {
+    if (!clip || typeof OfflineAudioContext === 'undefined') return;
+    ensureFallbackUrl(clip);
+    const blob = clip.fallbackBlob;
+    if (!blob || blob.size <= 0 || blob.size > MAX_PAUSE_ANALYZE_BYTES) return;
+    if (clip.pausesAnalyzedBlobSize === blob.size || clip.pausesAnalyzing) return;
+
+    const capturedId = clip.id;
+    const blobSize = blob.size;
+    clip.pausesAnalyzing = true;
+
+    blob
+      .arrayBuffer()
+      .then((buf) => {
+        const ctx = new OfflineAudioContext(1, 1, 22050);
+        return ctx.decodeAudioData(buf);
+      })
+      .then((decoded) => {
+        if (!activeClip || activeClip.id !== capturedId) return;
+        const pauses = extractPausesFromAudioBuffer(decoded);
+        activeClip.pauses = pauses;
+        activeClip.pausesDuration = decoded.duration;
+        activeClip.pausesAnalyzedBlobSize = blobSize;
+        activeClip.pausesAnalyzing = false;
+        postPauses(activeClip);
+      })
+      .catch(() => {
+        if (activeClip && activeClip.id === capturedId) {
+          activeClip.pausesAnalyzedBlobSize = blobSize;
+          activeClip.pausesAnalyzing = false;
+        }
+      });
+  }
+
   function tryFetchBlobFallback(clip, url) {
     if (!clip || !url || !url.startsWith('blob:')) return;
     const capturedId = clip.id;
@@ -820,6 +940,7 @@
         activeClip.mimeType = blob.type || activeClip.mimeType || '';
         ensureFallbackUrl(activeClip);
         emitState('blob-recovered');
+        analyzeClipPauses(activeClip);
       })
       .catch(() => {
         // Blob URL may already have been revoked or inaccessible.
@@ -887,6 +1008,10 @@
       paused: false,
       ended: false,
       dismissed: false,
+      pauses: [],
+      pausesDuration: null,
+      pausesAnalyzedBlobSize: 0,
+      pausesAnalyzing: false,
     };
 
     if (src.startsWith('blob:')) {
@@ -920,6 +1045,9 @@
     applyRateAndPitch(audio, preferredRate);
     syncTick();
     emitState('capture');
+    if (clip.fallbackBlob) {
+      analyzeClipPauses(clip);
+    }
   }
 
   function handleCommand(cmd) {
@@ -935,6 +1063,9 @@
         }
       }
       emitState('pong');
+      if (activeClip && activeClip.pauses && activeClip.pauses.length > 0) {
+        postPauses(activeClip);
+      }
       return;
     }
 
@@ -1278,6 +1409,7 @@
           if (activeClip && activeClip.mseRecord === record) {
             activeClip.fallbackBlobDirty = true;
             emitState('mse-complete');
+            analyzeClipPauses(activeClip);
           }
         }
       } catch {

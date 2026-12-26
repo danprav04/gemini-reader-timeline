@@ -295,6 +295,7 @@
       addHint('Alt+Space', 'Play');
       addHint('Alt+←/→', '±5s');
       addHint('Alt+[/]', 'Speed');
+      addHint('Alt+Click', 'Jump to text');
 
       body.append(scrubberWrap, transport, speedRow, hintRow);
 

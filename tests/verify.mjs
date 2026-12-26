@@ -49,7 +49,7 @@ await test('manifest.json is valid MV3 and strictly scoped to gemini.google.com'
 });
 
 await test('all JS files parse with zero syntax errors', () => {
-  for (const rel of ['src/hook.js', 'src/constants.js', 'src/styles.js', 'src/player.js', 'src/content.js']) {
+  for (const rel of ['src/hook.js', 'src/constants.js', 'src/styles.js', 'src/player.js', 'src/text-seek.js', 'src/content.js']) {
     const code = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     new vm.Script(code, { filename: rel });
   }
@@ -453,6 +453,47 @@ await test('hook.js captures MediaSource audio chunks and enables download/fallb
   const blobs = created.filter((c) => c.obj instanceof Blob);
   assert.ok(blobs.length >= 1);
   assert.equal(blobs[blobs.length - 1].obj.size, 10);
+});
+
+await test('text-seek.js weights Hebrew/math accurately and aligns sentence breaks to acoustic silence gaps', () => {
+  const ctx = {
+    globalThis: {},
+    window: { addEventListener() {}, removeEventListener() {}, innerWidth: 1280, innerHeight: 800, getComputedStyle: () => ({}) },
+    document: { addEventListener() {}, documentElement: null, body: null },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_SKIP: 3, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/text-seek.js'), 'utf8'), ctx);
+  const { charWeight, mapWeightToTime } = ctx.globalThis.__GRT.textSeekMath;
+
+  // Hebrew letters weigh more than Latin; niqqud marks are silent; math symbols weigh higher; decimal '.' is not a sentence break.
+  assert.ok(charWeight('א', 'ב', false) > charWeight('a', 'b', false));
+  assert.equal(charWeight('\u05B8', 'א', false), 0); // Qamats niqqud
+  assert.ok(charWeight('Δ', ' ', false) > charWeight('x', ' ', false));
+  assert.ok(charWeight('.', '1', false) < 1);
+  assert.ok(charWeight('.', ' ', false) >= 6);
+
+  // Without pauses, proportional mapping.
+  assert.equal(mapWeightToTime({ targetWeight: 50, totalWeight: 100, breaks: [], pauses: [], duration: 20, snapToOnset: true }), 10);
+
+  // With acoustic silence gaps shifted relative to uniform ratio (e.g. slower first sentence),
+  // DP snaps sentence 2 start right to the post-silence speech onset (5.6s instead of 4.0s).
+  const snapped = mapWeightToTime({
+    targetWeight: 21,
+    totalWeight: 100,
+    breaks: [
+      { weight: 20, strength: 1 },
+      { weight: 55, strength: 2 },
+    ],
+    pauses: [
+      { start: 5.0, end: 5.6, mid: 5.3 },
+      { start: 11.4, end: 12.1, mid: 11.75 },
+    ],
+    duration: 20,
+    snapToOnset: true,
+  });
+  assert.ok(Math.abs(snapped - 5.6) < 0.05, `Expected snap to 5.6s speech onset, got ${snapped}`);
 });
 
 console.log(`\nAll ${passed} checks passed.`);

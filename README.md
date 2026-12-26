@@ -11,6 +11,7 @@ Because it attaches to Gemini's native `<audio>` playback instead of using third
 - **Streaming-safe timeline:** When `audio.duration` is `Infinity` or `NaN`, displays elapsed time and a live range indicator while constraining seeking strictly to `audio.seekable`.
 - **Isolated dark-mode UI:** Rendered inside a **closed Shadow DOM** card anchored to the bottom-right corner — draggable by its header (double-click to reset), collapsible to a compact pill, and dismissible (reappears automatically on the next Listen click).
 - **Scrubbable seek bar:** Smooth progress bar with buffered range indicator, hover timestamp preview, and click-or-drag seeking without restarting playback.
+- **`Alt + Click` jump on response text:** Hold `Alt` and hover over any English, Hebrew (RTL), or mixed math text in a Gemini response to preview the target timestamp (with a non-invasive Shadow DOM word highlight), then click to jump directly there. Combines Hebrew/English/math/punctuation duration weighting with local acoustic silence-gap alignment (`OfflineAudioContext.decodeAudioData`) so jumps snap cleanly to sentence starts and speech pauses.
 - **Transport controls:** Play / Pause, `-5s`, `+5s`, and Replay from start.
 - **Speed pills:** Quick toggles for `0.75×`, `1×`, `1.25×`, `1.5×`, `1.75×`, and `2×` with `preservesPitch = true`, persisted across sessions via `chrome.storage.local` (with `localStorage` fallback).
 - **Audio download:** Header button downloads the captured Gemini Listen clip (sniffing MIME/magic bytes for `.mp3`, `.wav`, `.ogg`, `.webm`, `.m4a`, or `.flac`).
@@ -21,6 +22,7 @@ Active **only** when a Listen clip is loaded (not dismissed) and focus is **not*
 
 | Shortcut | Action |
 | --- | --- |
+| `Alt + Click` (on response text) | Jump audio directly to that point in the text |
 | `Alt + Space` | Play / Pause |
 | `Alt + Left` | Seek `-5s` |
 | `Alt + Right` | Seek `+5s` |
@@ -44,6 +46,7 @@ src/
   constants.js                Shared constants and time/speed formatters
   styles.js                   Scoped dark-mode CSS injected into the closed Shadow DOM
   player.js                   Floating card & minimized pill UI, scrubber, drag controller
+  text-seek.js                Alt+Click text-to-audio seeking, RTL/math weighting, overlay
   content.js                  ISOLATED-world storage bridge, message bus, keyboard shortcuts
 icons/                        16, 32, 48, 128 PNG icons
 scripts/generate_icons.py     Reproducible Pillow icon generator

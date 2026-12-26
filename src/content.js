@@ -2,7 +2,7 @@
   'use strict';
 
   const GRT = (globalThis.__GRT = globalThis.__GRT || {});
-  const { CONSTANTS, FloatingPlayer } = GRT;
+  const { CONSTANTS, FloatingPlayer, TextSeeker } = GRT;
 
   if (globalThis.__grtContentLoaded) return;
   globalThis.__grtContentLoaded = true;
@@ -215,6 +215,14 @@
     return false;
   }
 
+  const textSeeker = TextSeeker
+    ? new TextSeeker({
+      getState: () => lastState,
+      onSeek: (time) => postToHook({ type: 'SEEK', time }),
+      isEditableEventTarget,
+    })
+    : null;
+
   window.addEventListener(
     'keydown',
     (event) => {
@@ -273,7 +281,17 @@
 
     if (data.type === 'STATE') {
       lastState = data;
+      if (textSeeker && data.hasClip) {
+        textSeeker.clearPausesIfNewClip(data.clipId);
+      }
       player.updateState(data);
+      return;
+    }
+
+    if (data.type === 'PAUSES') {
+      if (textSeeker && Array.isArray(data.pauses)) {
+        textSeeker.setPauses(data.clipId, data.pauses);
+      }
       return;
     }
 
