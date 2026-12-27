@@ -572,6 +572,15 @@
     }
   }
 
+  function getSpokenContainer(respEl) {
+    if (!respEl || !respEl.querySelector) return respEl;
+    return (
+      respEl.querySelector('message-content, .model-response-text') ||
+      respEl.querySelector('.markdown') ||
+      respEl
+    );
+  }
+
   function canSeekState(state) {
     if (!state || !state.hasClip) return false;
     if (state.liveDead && state.canResume === false) return false;
@@ -581,6 +590,9 @@
   class TextSeeker {
     constructor(options) {
       this.getState = options.getState;
+      this.getActiveResponseEl = typeof options.getActiveResponseEl === 'function'
+        ? options.getActiveResponseEl
+        : null;
       this.onSeek = options.onSeek;
       this.isEditableEventTarget = options.isEditableEventTarget;
       this.overlay = new TextSeekOverlay();
@@ -639,25 +651,28 @@
       return map;
     }
 
+    getResolvedActiveResponse() {
+      const el = this.getActiveResponseEl
+        ? this.getActiveResponseEl()
+        : this.activeResponseEl;
+      return el && el.isConnected ? el : null;
+    }
+
     resolveTargetAtPoint(x, y) {
       const state = this.getState();
       if (!canSeekState(state)) return null;
 
+      const activeResp = this.getResolvedActiveResponse();
+      if (!activeResp) return null;
+
       const elUnder = document.elementFromPoint(x, y);
       if (!elUnder || isInteractiveTarget(elUnder)) return null;
 
-      const clickedResponse = findResponseContainer(elUnder);
-      if (!clickedResponse) return null;
+      // Strictly bind Alt hover / Alt+Click to the response whose audio is currently loaded/playing.
+      if (!activeResp.contains(elUnder)) return null;
 
-      // Prefer the response whose Listen button was clicked if the user clicked inside it.
-      // Otherwise fall back to the clicked response container (so Alt+Click works even after reload).
-      let container = clickedResponse;
-      if (this.activeResponseEl && this.activeResponseEl.isConnected) {
-        if (this.activeResponseEl.contains(elUnder) || elUnder.contains(this.activeResponseEl)) {
-          const inner = this.activeResponseEl.querySelector && this.activeResponseEl.querySelector('message-content, .model-response-text, .markdown');
-          container = inner && inner.contains(elUnder) ? inner : this.activeResponseEl;
-        }
-      }
+      const container = getSpokenContainer(activeResp);
+      if (!container || !container.contains(elUnder)) return null;
 
       const caret = caretFromPoint(x, y);
       if (!caret || caret.node.nodeType !== 3 || !container.contains(caret.node)) return null;
@@ -750,8 +765,10 @@
     }
 
     wireListeners() {
-      // Track which response's Listen button was clicked.
-      window.addEventListener('click', (event) => this.trackListenButtonClick(event), true);
+      // Track which response's Listen button was clicked when no shared provider is supplied.
+      if (!this.getActiveResponseEl) {
+        window.addEventListener('click', (event) => this.trackListenButtonClick(event), true);
+      }
 
       window.addEventListener('keydown', (event) => {
         if (event.key === 'Alt' && !event.ctrlKey && !event.metaKey && !event.shiftKey) {

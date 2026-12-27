@@ -23,6 +23,7 @@
   const AUTO_GEN_STABLE_MS = 1800;
   const AUTO_GEN_MIN_TEXT_LEN = 12;
   const MENU_WAIT_MS = 1200;
+  const PENDING_AUDIO_TIMEOUT_MS = 90_000;
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   function createSvg(nodes, attrs) {
@@ -151,6 +152,32 @@
     }
   }
 
+  function findClosestResponse(el) {
+    if (!el || typeof el.closest !== 'function') return null;
+    for (const sel of RESPONSE_SELECTORS) {
+      try {
+        const hit = el.closest(sel);
+        if (hit) return hit;
+      } catch {
+        // ignore
+      }
+    }
+    return null;
+  }
+
+  function isMoreMenuButton(btn) {
+    if (!btn || btn.disabled) return false;
+    const lbl = getButtonLabel(btn);
+    const testId = (btn.getAttribute && (btn.getAttribute('data-test-id') || '')).toLowerCase();
+    const icon = getIconToken(btn);
+    return (
+      icon === 'more_horiz' ||
+      icon === 'more_vert' ||
+      MORE_MENU_RE.test(lbl) ||
+      testId.includes('more-menu')
+    );
+  }
+
   function findMoreMenuButton(respEl) {
     if (!respEl) return null;
     // Check response message-actions first so we never hit a nested button elsewhere.
@@ -175,16 +202,7 @@
       // Prefer buttons near the footer/bottom of the response.
       for (let i = buttons.length - 1; i >= 0; i--) {
         const btn = buttons[i];
-        if (btn.disabled) continue;
-        const lbl = getButtonLabel(btn);
-        const testId = (btn.getAttribute && (btn.getAttribute('data-test-id') || '')).toLowerCase();
-        const icon = getIconToken(btn);
-        if (
-          icon === 'more_horiz' ||
-          icon === 'more_vert' ||
-          MORE_MENU_RE.test(lbl) ||
-          testId.includes('more-menu')
-        ) {
+        if (isMoreMenuButton(btn)) {
           return btn;
         }
       }
@@ -287,6 +305,10 @@
       this.hoveredResponseEl = null;
       this.activeAudioResponseEl = null;
       this.activeClipId = null;
+      this.pendingAudioResponseEl = null;
+      this.pendingAudioAtMs = 0;
+      this.lastMenuResponseEl = null;
+      this.lastMenuAtMs = 0;
 
       this.seenResponses = new WeakSet();
       this.autoTriggeredResponses = new WeakSet();
@@ -336,26 +358,41 @@
       window.addEventListener('scroll', () => this.schedulePositionUpdate(), { passive: true, capture: true });
       window.addEventListener('resize', () => this.schedulePositionUpdate(), { passive: true });
 
-      // Track manual Listen button clicks so our pill maps to the right response.
+      // Track manual Listen button & more-menu clicks so active audio stays mapped to its exact response.
       window.addEventListener('click', (e) => {
         const raw = e.target;
         const target = raw && raw.nodeType === 1 ? raw : (raw && raw.parentElement ? raw.parentElement : null);
         if (!target || typeof target.closest !== 'function') return;
         const btn = target.closest('button, [role="button"], [role="menuitem"]');
         if (!btn) return;
+        const directResp = findClosestResponse(btn);
+
+        if (directResp && isMoreMenuButton(btn)) {
+          this.lastMenuResponseEl = directResp;
+          this.lastMenuAtMs = Date.now();
+          return;
+        }
+
         const lbl = getButtonLabel(btn);
-        if (!LISTEN_DIRECT_RE.test(lbl) || STOP_GENERATING_RE.test(lbl)) return;
-        for (const sel of RESPONSE_SELECTORS) {
-          try {
-            const resp = btn.closest(sel);
-            if (resp) {
-              this.activeAudioResponseEl = resp;
-              this.schedulePositionUpdate();
-              return;
-            }
-          } catch {
-            // ignore
-          }
+        const isDirectListen = LISTEN_DIRECT_RE.test(lbl) && !STOP_GENERATING_RE.test(lbl);
+        const overlayMenu = !directResp && btn.closest('.cdk-overlay-pane, .mat-mdc-menu-panel');
+        const icon = overlayMenu ? getIconToken(btn) : '';
+        const isMenuListen = Boolean(overlayMenu && (isDirectListen || icon === 'volume_up' || icon === 'brand_awareness'));
+        if (!isDirectListen && !isMenuListen) return;
+
+        let resp = directResp;
+        if (
+          !resp &&
+          overlayMenu &&
+          this.lastMenuResponseEl &&
+          this.lastMenuResponseEl.isConnected &&
+          Date.now() - this.lastMenuAtMs < PENDING_AUDIO_TIMEOUT_MS
+        ) {
+          resp = this.lastMenuResponseEl;
+        }
+        if (resp) {
+          this.setPendingAudioResponse(resp);
+          this.schedulePositionUpdate();
         }
       }, true);
 
@@ -553,6 +590,39 @@
       }, 2200);
     }
 
+    setPendingAudioResponse(respEl) {
+      if (!respEl) return;
+      this.pendingAudioResponseEl = respEl;
+      this.pendingAudioAtMs = Date.now();
+    }
+
+    clearPendingIf(respEl) {
+      if (this.pendingAudioResponseEl === respEl) {
+        this.pendingAudioResponseEl = null;
+        this.pendingAudioAtMs = 0;
+      }
+    }
+
+    isNewChatTransition(prevUrl, curUrl) {
+      try {
+        const prevPath = new URL(prevUrl).pathname;
+        const curPath = new URL(curUrl).pathname;
+        return /^\/app\/?$/.test(prevPath) && /^\/app\/[^/]+/.test(curPath);
+      } catch {
+        return false;
+      }
+    }
+
+    getActiveResponseEl() {
+      const curUrl = typeof location !== 'undefined' ? location.href : '';
+      if (curUrl && this.lastUrl && curUrl !== this.lastUrl && !this.isNewChatTransition(this.lastUrl, curUrl)) {
+        return null;
+      }
+      return this.activeAudioResponseEl && this.activeAudioResponseEl.isConnected
+        ? this.activeAudioResponseEl
+        : null;
+    }
+
     async handlePillClick() {
       const targetEl = this.boundResponseEl;
       if (!targetEl || !targetEl.isConnected) return;
@@ -571,11 +641,12 @@
       }
 
       // Otherwise trigger Gemini's native Listen button for this response.
-      this.activeAudioResponseEl = targetEl;
+      // Keep activeAudioResponseEl bound to the currently playing clip until the new clipId arrives.
+      this.setPendingAudioResponse(targetEl);
       this.setFeedback('Starting…');
       const ok = await triggerNativeListen(targetEl, true);
       if (!ok) {
-        this.activeAudioResponseEl = null;
+        this.clearPendingIf(targetEl);
         this.setFeedback('Listen button not found');
       } else {
         this.schedulePositionUpdate();
@@ -583,8 +654,19 @@
     }
 
     onStateUpdate(state) {
-      if (state && state.hasClip && state.clipId !== this.activeClipId) {
+      if (!state || !state.hasClip) {
+        this.activeClipId = null;
+        this.activeAudioResponseEl = null;
+      } else if (state.clipId !== this.activeClipId) {
+        const hasFreshPending = Boolean(
+          this.pendingAudioResponseEl &&
+          this.pendingAudioResponseEl.isConnected &&
+          Date.now() - this.pendingAudioAtMs < PENDING_AUDIO_TIMEOUT_MS,
+        );
         this.activeClipId = state.clipId;
+        this.activeAudioResponseEl = hasFreshPending ? this.pendingAudioResponseEl : null;
+        this.pendingAudioResponseEl = null;
+        this.pendingAudioAtMs = 0;
       }
       this.schedulePositionUpdate();
     }
@@ -610,10 +692,27 @@
     tick() {
       const curUrl = typeof location !== 'undefined' ? location.href : '';
       if (curUrl !== this.lastUrl) {
+        const keepConnected = this.isNewChatTransition(this.lastUrl, curUrl);
         this.lastUrl = curUrl;
         // On SPA conversation switch, re-seed existing responses so history isn't auto-generated.
         this.hoveredResponseEl = null;
-        this.activeAudioResponseEl = null;
+        if (!keepConnected) {
+          this.activeAudioResponseEl = null;
+          this.pendingAudioResponseEl = null;
+          this.lastMenuResponseEl = null;
+          this.pendingAudioAtMs = 0;
+          this.lastMenuAtMs = 0;
+        } else {
+          if (this.activeAudioResponseEl && !this.activeAudioResponseEl.isConnected) this.activeAudioResponseEl = null;
+          if (this.pendingAudioResponseEl && !this.pendingAudioResponseEl.isConnected) {
+            this.pendingAudioResponseEl = null;
+            this.pendingAudioAtMs = 0;
+          }
+          if (this.lastMenuResponseEl && !this.lastMenuResponseEl.isConnected) {
+            this.lastMenuResponseEl = null;
+            this.lastMenuAtMs = 0;
+          }
+        }
         this.seedExistingResponses();
         this.schedulePositionUpdate();
         return;
@@ -663,15 +762,13 @@
       this.autoGenBusy = true;
       this.autoTriggeredResponses.add(respEl);
       try {
-        this.activeAudioResponseEl = respEl;
+        this.setPendingAudioResponse(respEl);
         this.onExpectBackground(true);
         const allowMenu = document.visibilityState === 'visible';
         const ok = await triggerNativeListen(respEl, allowMenu);
         if (!ok) {
           this.onExpectBackground(false);
-          if (this.activeAudioResponseEl === respEl) {
-            this.activeAudioResponseEl = null;
-          }
+          this.clearPendingIf(respEl);
         }
       } finally {
         this.autoGenBusy = false;
@@ -770,7 +867,9 @@
 
   GRT.ResponseButtonController = ResponseButtonController;
   GRT.responseButtonHelpers = {
+    findClosestResponse,
     findDirectListenButton,
+    isMoreMenuButton,
     findMoreMenuButton,
     findListenItemInOpenMenu,
     hasVisibleOpenMenu,

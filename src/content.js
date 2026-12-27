@@ -255,20 +255,21 @@
     return false;
   }
 
-  const textSeeker = TextSeeker
-    ? new TextSeeker({
-      getState: () => lastState,
-      onSeek: (time) => postToHook({ type: 'SEEK', time, play: true }),
-      isEditableEventTarget,
-    })
-    : null;
-
   const responseButton = ResponseButtonController
     ? new ResponseButtonController({
       getState: () => lastState,
       getPrefs: () => prefs,
       onExpectBackground: (enabled) => postToHook({ type: 'EXPECT_BACKGROUND', enabled, timeoutMs: 15000 }),
       onShowPlayer: () => postToHook({ type: 'SHOW' }),
+    })
+    : null;
+
+  const textSeeker = TextSeeker
+    ? new TextSeeker({
+      getState: () => lastState,
+      getActiveResponseEl: () => (responseButton ? responseButton.getActiveResponseEl() : null),
+      onSeek: (time) => postToHook({ type: 'SEEK', time, play: true }),
+      isEditableEventTarget,
     })
     : null;
 

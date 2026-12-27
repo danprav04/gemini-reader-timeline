@@ -786,15 +786,18 @@ await test('response-button.js ignores Gemini hidden uploader [role=menu] and cl
 await test('text-seek.js resolves Play target and seeks on Alt+Click when player is dismissed/background-ready', () => {
   const listeners = new Map();
   const textNode = { nodeType: 3, nodeValue: 'איזה מזל שעשינו חימום היום' };
+  const pEl = { nodeType: 1, tagName: 'P', getAttribute: () => null };
   const container = {
     nodeType: 1,
     tagName: 'MESSAGE-CONTENT',
     isConnected: true,
     parentElement: null,
-    contains: (n) => n === textNode || n === container,
+    contains: (n) => n === textNode || n === pEl || n === container,
     querySelector: () => null,
     getAttribute: () => null,
   };
+  pEl.parentElement = container;
+  pEl.closest = (sel) => (sel === 'message-content' ? container : null);
   const fakeRect = { left: 100, top: 200, right: 180, bottom: 220, width: 80, height: 20 };
   let walked = false;
   const ctx = {
@@ -817,13 +820,7 @@ await test('text-seek.js resolves Play target and seeks on Alt+Click when player
       addEventListener() {},
       documentElement: null,
       body: null,
-      elementFromPoint: () => ({
-        nodeType: 1,
-        tagName: 'P',
-        parentElement: container,
-        getAttribute: () => null,
-        closest: (sel) => (sel === 'message-content' ? container : null),
-      }),
+      elementFromPoint: () => pEl,
       caretPositionFromPoint: () => ({ offsetNode: textNode, offset: 5 }),
       createTreeWalker: () => ({
         nextNode() {
@@ -859,6 +856,7 @@ await test('text-seek.js resolves Play target and seeks on Alt+Click when player
   const sought = [];
   const seeker = new ctx.globalThis.__GRT.TextSeeker({
     getState: () => state,
+    getActiveResponseEl: () => container,
     onSeek: (t) => sought.push(t),
     isEditableEventTarget: () => false,
   });
@@ -1100,6 +1098,284 @@ await test('hook.js SEEK with play:true starts dismissed/background-ready/silent
   assert.equal(lastState().dismissed, false);
   assert.equal(lastState().backgroundOnly, false);
   assert.equal(lastState().paused, false);
+});
+
+await test('text-seek.js ignores Alt hover/Alt+Click on other text blocks, thoughts, or when active response is unknown', () => {
+  const listeners = new Map();
+  const textA = { nodeType: 3, nodeValue: 'First response spoken text here.' };
+  const textB = { nodeType: 3, nodeValue: 'Second response different text block.' };
+  const textThought = { nodeType: 3, nodeValue: 'Thinking summary text.' };
+  const pA = { nodeType: 1, tagName: 'P', getAttribute: () => null };
+  const pB = { nodeType: 1, tagName: 'P', getAttribute: () => null };
+  const pThought = { nodeType: 1, tagName: 'SPAN', getAttribute: () => null };
+  const msgA = {
+    nodeType: 1,
+    tagName: 'MESSAGE-CONTENT',
+    isConnected: true,
+    contains: (n) => n === msgA || n === pA || n === textA,
+    querySelector: () => null,
+    getAttribute: () => null,
+  };
+  const msgB = {
+    nodeType: 1,
+    tagName: 'MESSAGE-CONTENT',
+    isConnected: true,
+    contains: (n) => n === msgB || n === pB || n === textB,
+    querySelector: () => null,
+    getAttribute: () => null,
+  };
+  const respA = {
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+    contains: (n) => n === respA || msgA.contains(n) || n === pThought || n === textThought,
+    querySelector: (sel) => (sel.includes('message-content') ? msgA : null),
+    getAttribute: () => null,
+  };
+  const respB = {
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+    contains: (n) => n === respB || msgB.contains(n),
+    querySelector: (sel) => (sel.includes('message-content') ? msgB : null),
+    getAttribute: () => null,
+  };
+  pA.parentElement = msgA;
+  pB.parentElement = msgB;
+  pThought.parentElement = respA;
+  pA.closest = (sel) => (sel === 'model-response' ? respA : sel === 'message-content' ? msgA : null);
+  pB.closest = (sel) => (sel === 'model-response' ? respB : sel === 'message-content' ? msgB : null);
+  pThought.closest = (sel) => (sel === 'model-response' ? respA : null);
+
+  let elUnder = pB;
+  let caretNode = textB;
+  let walkList = [textB];
+  let walkIdx = 0;
+  const fakeRect = { left: 100, top: 200, right: 200, bottom: 220, width: 100, height: 20 };
+
+  const ctx = {
+    globalThis: {},
+    performance: { now: () => 1000 },
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    window: {
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener() {},
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    },
+    document: {
+      hidden: false,
+      addEventListener() {},
+      documentElement: null,
+      body: null,
+      elementFromPoint: () => elUnder,
+      caretPositionFromPoint: () => ({ offsetNode: caretNode, offset: 4 }),
+      createTreeWalker: () => ({
+        nextNode() {
+          if (walkIdx >= walkList.length) return null;
+          return walkList[walkIdx++];
+        },
+      }),
+      createRange: () => ({ setStart() {}, setEnd() {}, getClientRects: () => [fakeRect] }),
+    },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_SKIP: 3, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/text-seek.js'), 'utf8'), ctx);
+
+  let activeResp = respA;
+  const sought = [];
+  const state = {
+    hasClip: true,
+    clipId: 1,
+    dismissed: false,
+    paused: false,
+    ended: false,
+    durationIsFinite: true,
+    duration: 40,
+    liveDead: false,
+    canResume: true,
+  };
+  const seeker = new ctx.globalThis.__GRT.TextSeeker({
+    getState: () => state,
+    getActiveResponseEl: () => activeResp,
+    onSeek: (t) => sought.push(t),
+    isEditableEventTarget: () => false,
+  });
+
+  // Clicking Response B while Response A's audio is active must do nothing.
+  let prevented = false;
+  const fireClick = () => {
+    prevented = false;
+    const evt = {
+      button: 0,
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      clientX: 120,
+      clientY: 210,
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    };
+    for (const fn of listeners.get('click') || []) fn(evt);
+  };
+
+  assert.equal(seeker.resolveTargetAtPoint(120, 210), null);
+  fireClick();
+  assert.equal(prevented, false);
+  assert.equal(sought.length, 0);
+
+  // Clicking non-spoken thought summary inside Response A must also do nothing.
+  elUnder = pThought;
+  caretNode = textThought;
+  walkList = [textThought];
+  walkIdx = 0;
+  assert.equal(seeker.resolveTargetAtPoint(120, 210), null);
+
+  // Clicking when active response is unknown (e.g. after switching chats) must do nothing.
+  elUnder = pA;
+  caretNode = textA;
+  walkList = [textA];
+  walkIdx = 0;
+  activeResp = null;
+  assert.equal(seeker.resolveTargetAtPoint(120, 210), null);
+  fireClick();
+  assert.equal(sought.length, 0);
+
+  // Clicking the matching active response (Response A) still seeks normally.
+  activeResp = respA;
+  const hitA = seeker.resolveTargetAtPoint(120, 210);
+  assert.ok(hitA && hitA.canJump);
+  fireClick();
+  assert.equal(prevented, true);
+  assert.equal(sought.length, 1);
+});
+
+await test('response-button.js tracks active response per clipId, binds more_horiz overlay Listen, and clears on chat switch', async () => {
+  const listeners = new Map();
+  let currentHref = 'https://gemini.google.com/app';
+  const respA = { nodeType: 1, isConnected: true, querySelectorAll: () => [], getBoundingClientRect: () => ({ top: 100, bottom: 200, width: 400, height: 100 }), parentElement: null };
+  const respB = { nodeType: 1, isConnected: true, querySelectorAll: () => [], getBoundingClientRect: () => ({ top: 300, bottom: 400, width: 400, height: 100 }), parentElement: null };
+
+  const moreBtnA = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Show more options' : ''),
+    textContent: '',
+    querySelector: (sel) => (sel.includes('fonticon') ? { getAttribute: () => 'more_horiz', textContent: '' } : null),
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return respA;
+      return null;
+    },
+  };
+  const menuListenItem = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: () => '',
+    textContent: 'Listen',
+    querySelector: () => null,
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel.includes('cdk-overlay-pane')) return {};
+      return null;
+    },
+  };
+  const directListenB = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Listen' : ''),
+    textContent: '',
+    querySelector: () => null,
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return respB;
+      return null;
+    },
+  };
+
+  let state = { hasClip: false };
+  const ctx = {
+    globalThis: {},
+    URL,
+    window: {
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      innerWidth: 1280,
+      innerHeight: 800,
+    },
+    document: {
+      visibilityState: 'visible',
+      addEventListener() {},
+      dispatchEvent() {},
+      querySelectorAll: () => [],
+      documentElement: null,
+      body: null,
+    },
+    location: { get href() { return currentHref; } },
+    KeyboardEvent: class {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/response-button.js'), 'utf8'), ctx);
+
+  const ctrl = new ctx.globalThis.__GRT.ResponseButtonController({
+    getState: () => state,
+    getPrefs: () => ({ autoGenerate: false }),
+    onExpectBackground() {},
+    onShowPlayer() {},
+  });
+  ctrl.schedulePositionUpdate = () => {};
+
+  const fireClick = (target) => {
+    for (const fn of listeners.get('click') || []) fn({ target });
+  };
+
+  // 1. Native more_horiz -> overlay menu Listen binds clipId 1 to Response A.
+  fireClick(moreBtnA);
+  fireClick(menuListenItem);
+  assert.equal(ctrl.getActiveResponseEl(), null, 'must not bind before clipId arrives');
+  state = { hasClip: true, clipId: 1, paused: false, ended: false };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), respA);
+
+  // 2. Pending click on Response B must keep Response A active until clipId advances to 2.
+  fireClick(directListenB);
+  assert.equal(ctrl.getActiveResponseEl(), respA, 'must keep Response A active while Response B is pending');
+  ctrl.clearPendingIf(directListenB.closest('model-response'));
+  assert.equal(ctrl.getActiveResponseEl(), respA, 'failed trigger must preserve Response A');
+
+  // Re-click Listen on Response B, then advance clipId -> promotes to Response B.
+  fireClick(directListenB);
+  state = { hasClip: true, clipId: 2, paused: false, ended: false };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), respB);
+
+  // 3. New-chat URL transition (/app -> /app/chat-1) preserves connected active response.
+  currentHref = 'https://gemini.google.com/app/chat-1';
+  assert.equal(ctrl.getActiveResponseEl(), respB);
+  ctrl.tick();
+  assert.equal(ctrl.getActiveResponseEl(), respB);
+
+  // 4. Switching chats (/app/chat-1 -> /app/chat-2) immediately clears active response before tick().
+  currentHref = 'https://gemini.google.com/app/chat-2';
+  assert.equal(ctrl.getActiveResponseEl(), null, 'must clear immediately on chat switch');
+  ctrl.tick();
+  assert.equal(ctrl.getActiveResponseEl(), null);
 });
 
 console.log(`\nAll ${passed} checks passed.`);
