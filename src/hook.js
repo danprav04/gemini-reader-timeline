@@ -1360,7 +1360,7 @@
     if (action === 'SEEK') {
       const target = Number(cmd.time);
       if (!Number.isFinite(target)) return;
-      seekTo(target);
+      seekTo(target, Boolean(cmd.play));
       return;
     }
 
@@ -1427,7 +1427,7 @@
     }
   }
 
-  function seekTo(rawTarget) {
+  function seekTo(rawTarget, autoPlay) {
     const clip = activeClip;
     if (!clip) return;
     const media = getActiveMedia(clip);
@@ -1437,31 +1437,67 @@
       return;
     }
     const clamped = clamp(rawTarget, bounds.min, bounds.max);
-    const shouldStayPlaying = !clip.paused && !clip.ended;
+    const shouldPlay = Boolean(autoPlay) || (!clip.paused && !clip.ended);
+
+    if (autoPlay) {
+      clip.pendingStartPause = false;
+      clip.silentPreload = false;
+      clip.backgroundOnly = false;
+      clip.dismissed = false;
+      restoreMuted(clip);
+    }
 
     if (clip.usingFallback || clip.liveDead || !clip.liveAudio) {
-      switchToFallback(clamped, shouldStayPlaying);
+      switchToFallback(clamped, shouldPlay);
       return;
     }
 
     const srcNow = getMediaSrc(clip.liveAudio);
     if (!srcNow && !clip.liveAudio.srcObject) {
       clip.liveDead = true;
-      switchToFallback(clamped, shouldStayPlaying);
+      switchToFallback(clamped, shouldPlay);
       return;
     }
 
     try {
-      clip.liveAudio.currentTime = clamped;
+      const live = clip.liveAudio;
+      live.currentTime = clamped;
       clip.lastTime = clamped;
       if (Number.isFinite(clip.lastDuration) && clamped < clip.lastDuration - 0.1) {
         clip.ended = false;
       }
-      emitState('seek');
+      if (autoPlay) {
+        const wasPaused = Boolean(live.paused || clip.ended);
+        applyRateAndPitch(live, preferredRate);
+        if (!wasPaused) {
+          clip.paused = false;
+          syncTick();
+          emitState('seek');
+        } else {
+          emitState('seek');
+          const p = origPlay.call(live);
+          if (p && typeof p.catch === 'function') {
+            p.catch((err) => {
+              if (activeClip !== clip) return;
+              if (err && err.name === 'AbortError') return;
+              if (hasFallbackPlaybackSource(clip)) {
+                clip.liveDead = true;
+                switchToFallback(clamped, true);
+              } else {
+                clip.paused = true;
+                syncTick();
+                emitState('play-error');
+              }
+            });
+          }
+        }
+      } else {
+        emitState('seek');
+      }
     } catch {
       if (hasFallbackPlaybackSource(clip)) {
         clip.liveDead = true;
-        switchToFallback(clamped, shouldStayPlaying);
+        switchToFallback(clamped, shouldPlay);
       }
     }
   }

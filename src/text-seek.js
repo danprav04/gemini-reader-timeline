@@ -572,6 +572,12 @@
     }
   }
 
+  function canSeekState(state) {
+    if (!state || !state.hasClip) return false;
+    if (state.liveDead && state.canResume === false) return false;
+    return true;
+  }
+
   class TextSeeker {
     constructor(options) {
       this.getState = options.getState;
@@ -635,7 +641,7 @@
 
     resolveTargetAtPoint(x, y) {
       const state = this.getState();
-      if (!state || !state.hasClip || state.dismissed) return null;
+      if (!canSeekState(state)) return null;
 
       const elUnder = document.elementFromPoint(x, y);
       if (!elUnder || isInteractiveTarget(elUnder)) return null;
@@ -697,12 +703,14 @@
         snapToOnset: true,
       });
 
+      const willStart = Boolean(state.paused || state.ended || state.dismissed);
+
       return {
         rects,
         anchorX,
         anchorY,
         time,
-        label: `Jump ~${formatTime(time)}`,
+        label: `${willStart ? 'Play' : 'Jump'} ~${formatTime(time)}`,
         canJump: true,
       };
     }
@@ -753,7 +761,7 @@
             return;
           }
           const state = this.getState();
-          if (state && state.hasClip && !state.dismissed) {
+          if (canSeekState(state)) {
             this.altHeld = true;
             if (this.lastPointer) this.updateHover(this.lastPointer.x, this.lastPointer.y);
           }
@@ -787,7 +795,7 @@
         const isPureAlt = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
         if (isPureAlt && !this.altHeld) {
           const state = this.getState();
-          if (state && state.hasClip && !state.dismissed) this.altHeld = true;
+          if (canSeekState(state)) this.altHeld = true;
         } else if (!isPureAlt && this.altHeld) {
           this.altHeld = false;
         }

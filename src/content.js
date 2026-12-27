@@ -258,7 +258,7 @@
   const textSeeker = TextSeeker
     ? new TextSeeker({
       getState: () => lastState,
-      onSeek: (time) => postToHook({ type: 'SEEK', time }),
+      onSeek: (time) => postToHook({ type: 'SEEK', time, play: true }),
       isEditableEventTarget,
     })
     : null;

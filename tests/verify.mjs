@@ -783,4 +783,323 @@ await test('response-button.js ignores Gemini hidden uploader [role=menu] and cl
   assert.equal(listenClicked, true);
 });
 
+await test('text-seek.js resolves Play target and seeks on Alt+Click when player is dismissed/background-ready', () => {
+  const listeners = new Map();
+  const textNode = { nodeType: 3, nodeValue: 'איזה מזל שעשינו חימום היום' };
+  const container = {
+    nodeType: 1,
+    tagName: 'MESSAGE-CONTENT',
+    isConnected: true,
+    parentElement: null,
+    contains: (n) => n === textNode || n === container,
+    querySelector: () => null,
+    getAttribute: () => null,
+  };
+  const fakeRect = { left: 100, top: 200, right: 180, bottom: 220, width: 80, height: 20 };
+  let walked = false;
+  const ctx = {
+    globalThis: {},
+    performance: { now: () => 1000 },
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    window: {
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener() {},
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    },
+    document: {
+      hidden: false,
+      addEventListener() {},
+      documentElement: null,
+      body: null,
+      elementFromPoint: () => ({
+        nodeType: 1,
+        tagName: 'P',
+        parentElement: container,
+        getAttribute: () => null,
+        closest: (sel) => (sel === 'message-content' ? container : null),
+      }),
+      caretPositionFromPoint: () => ({ offsetNode: textNode, offset: 5 }),
+      createTreeWalker: () => ({
+        nextNode() {
+          if (walked) return null;
+          walked = true;
+          return textNode;
+        },
+      }),
+      createRange: () => ({
+        setStart() {},
+        setEnd() {},
+        getClientRects: () => [fakeRect],
+      }),
+    },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_SKIP: 3, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/text-seek.js'), 'utf8'), ctx);
+
+  let state = {
+    hasClip: true,
+    clipId: 1,
+    dismissed: true,
+    backgroundOnly: true,
+    paused: true,
+    ended: false,
+    durationIsFinite: true,
+    duration: 55,
+    liveDead: false,
+    canResume: true,
+  };
+  const sought = [];
+  const seeker = new ctx.globalThis.__GRT.TextSeeker({
+    getState: () => state,
+    onSeek: (t) => sought.push(t),
+    isEditableEventTarget: () => false,
+  });
+
+  // Dismissed + background-ready + paused clip must still resolve with "Play ~".
+  const readyTarget = seeker.resolveTargetAtPoint(120, 210);
+  assert.ok(readyTarget && readyTarget.canJump, 'must resolve target when dismissed/paused');
+  assert.ok(readyTarget.label.startsWith('Play ~'), `Expected "Play ~", got "${readyTarget.label}"`);
+  assert.ok(readyTarget.time > 0 && readyTarget.time < 55);
+
+  // Playing (not dismissed) clip shows "Jump ~".
+  state = Object.assign({}, state, { dismissed: false, paused: false });
+  const playingTarget = seeker.resolveTargetAtPoint(120, 210);
+  assert.ok(playingTarget.label.startsWith('Jump ~'), `Expected "Jump ~", got "${playingTarget.label}"`);
+
+  // Dead clip with no fallback cannot be jumped to.
+  state = Object.assign({}, state, { dismissed: true, paused: true, liveDead: true, canResume: false });
+  assert.equal(seeker.resolveTargetAtPoint(120, 210), null);
+
+  // Alt+Click in dismissed background-ready state triggers onSeek immediately.
+  state = Object.assign({}, state, { liveDead: false, canResume: true });
+  let prevented = false;
+  let stopped = false;
+  const clickEvt = {
+    button: 0,
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    clientX: 120,
+    clientY: 210,
+    preventDefault() { prevented = true; },
+    stopPropagation() { stopped = true; },
+  };
+  for (const fn of listeners.get('click') || []) fn(clickEvt);
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.equal(sought.length, 1);
+  assert.ok(Math.abs(sought[0] - readyTarget.time) < 0.001);
+});
+
+await test('hook.js SEEK with play:true starts dismissed/background-ready/silent-preload/fallback clips immediately', async () => {
+  const posted = [];
+  const messageListeners = [];
+  let urlSeq = 0;
+
+  class FakeTimeRanges {
+    constructor(ranges = []) { this._ranges = ranges; }
+    get length() { return this._ranges.length; }
+    start(i) { return this._ranges[i][0]; }
+    end(i) { return this._ranges[i][1]; }
+  }
+
+  class FakeHTMLMediaElement {
+    constructor() {
+      this.tagName = 'AUDIO';
+      this.src = '';
+      this.currentSrc = '';
+      this.srcObject = null;
+      this.currentTime = 0;
+      this.duration = 55;
+      this.paused = true;
+      this.ended = false;
+      this.muted = false;
+      this.playbackRate = 1;
+      this.preservesPitch = false;
+      this.readyState = 4;
+      this.networkState = 1;
+      this.buffered = new FakeTimeRanges([[0, 55]]);
+      this.seekable = new FakeTimeRanges([[0, 55]]);
+      this._listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      list.push(fn);
+      this._listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      this._listeners.set(type, list.filter((f) => f !== fn));
+    }
+    dispatch(type) {
+      for (const fn of (this._listeners.get(type) || []).slice()) fn();
+    }
+    load() {
+      if (this.src || this.currentSrc) {
+        this.currentSrc = this.src || this.currentSrc;
+        this.readyState = 4;
+        this.dispatch('loadedmetadata');
+      }
+    }
+    querySelector() { return null; }
+  }
+
+  let playMode = 'normal';
+  let resolveSlowPlay = null;
+  let rejectTarget = null;
+  const played = [];
+  FakeHTMLMediaElement.prototype.play = function () {
+    played.push(this);
+    if (playMode === 'reject-target' && this === rejectTarget) {
+      return Promise.reject(Object.assign(new Error('revoked'), { name: 'NotSupportedError' }));
+    }
+    this.paused = false;
+    this.dispatch('play');
+    if (playMode === 'slow') {
+      return new Promise((r) => { resolveSlowPlay = r; });
+    }
+    return Promise.resolve();
+  };
+  FakeHTMLMediaElement.prototype.pause = function () {
+    this.paused = true;
+    this.dispatch('pause');
+  };
+
+  class FakeMediaSource {
+    addSourceBuffer() { return new FakeSourceBuffer(); }
+    endOfStream() {}
+  }
+  class FakeSourceBuffer {}
+  FakeSourceBuffer.prototype.appendBuffer = function () {};
+
+  const sandbox = {
+    HTMLMediaElement: FakeHTMLMediaElement,
+    HTMLAudioElement: FakeHTMLMediaElement,
+    Audio: FakeHTMLMediaElement,
+    URL: {
+      createObjectURL() { return `blob:https://gemini.google.com/altseek-${++urlSeq}`; },
+      revokeObjectURL() {},
+    },
+    Blob,
+    MediaSource: FakeMediaSource,
+    SourceBuffer: FakeSourceBuffer,
+    ArrayBuffer,
+    Uint8Array,
+    atob,
+    fetch: async () => ({ ok: false }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    document: {
+      body: { appendChild() {} },
+      documentElement: { appendChild() {} },
+      createElement: () => ({ style: {}, click() {}, remove() {} }),
+    },
+    window: {
+      location: { origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app' },
+      postMessage(msg) { posted.push(msg); },
+      addEventListener(type, fn) { if (type === 'message') messageListeners.push(fn); },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/hook.js'), 'utf8'), sandbox);
+
+  const sendCmd = (cmd) => {
+    const evt = {
+      source: sandbox.window,
+      origin: 'https://gemini.google.com',
+      data: Object.assign({ channel: 'gemini-reader-timeline:v1', source: 'ui' }, cmd),
+    };
+    for (const fn of messageListeners) fn(evt);
+  };
+  const lastState = () => [...posted].reverse().find((m) => m.type === 'STATE');
+
+  // 1. Background-ready & dismissed clip ("Open player · 0:55").
+  sendCmd({ type: 'EXPECT_BACKGROUND', enabled: true, timeoutMs: 15000 });
+  const blobUrl = sandbox.URL.createObjectURL(new Blob([new Uint8Array([0x49, 0x44, 0x33, 4])], { type: 'audio/mpeg' }));
+  const audio = new FakeHTMLMediaElement();
+  audio.src = blobUrl;
+  audio.currentSrc = blobUrl;
+  await audio.play();
+  await Promise.resolve();
+  assert.equal(lastState().dismissed, true);
+  assert.equal(lastState().paused, true);
+
+  // Plain SEEK (scrubber) while paused must keep it paused and dismissed.
+  sendCmd({ type: 'SEEK', time: 10 });
+  assert.equal(audio.currentTime, 10);
+  assert.equal(audio.paused, true);
+  assert.equal(lastState().dismissed, true);
+
+  // SEEK with play:true immediately reveals player, seeks, and starts playing!
+  sendCmd({ type: 'SEEK', time: 22.5, play: true });
+  await Promise.resolve();
+  assert.equal(audio.currentTime, 22.5);
+  assert.equal(audio.paused, false);
+  assert.equal(audio.muted, false);
+  assert.equal(lastState().dismissed, false);
+  assert.equal(lastState().backgroundOnly, false);
+  assert.equal(lastState().paused, false);
+
+  // 2. While still in silentPreload (muted & playing in background), SEEK play:true unmutes and keeps playing.
+  playMode = 'slow';
+  sendCmd({ type: 'EXPECT_BACKGROUND', enabled: true, timeoutMs: 15000 });
+  const blobUrl2 = sandbox.URL.createObjectURL(new Blob([new Uint8Array([0x49, 0x44, 0x33, 5])], { type: 'audio/mpeg' }));
+  const audio2 = new FakeHTMLMediaElement();
+  audio2.src = blobUrl2;
+  audio2.currentSrc = blobUrl2;
+  const slowPromise = audio2.play();
+  assert.equal(audio2.muted, true);
+  assert.equal(lastState().dismissed, true);
+  assert.equal(lastState().generating, true);
+
+  sendCmd({ type: 'SEEK', time: 14, play: true });
+  resolveSlowPlay();
+  await slowPromise;
+  await Promise.resolve();
+  assert.equal(audio2.currentTime, 14);
+  assert.equal(audio2.muted, false);
+  assert.equal(audio2.paused, false);
+  assert.equal(lastState().paused, false);
+  assert.equal(lastState().generating, false);
+  assert.equal(lastState().dismissed, false);
+
+  // 3. If live audio rejects play() during SEEK play:true, seamlessly fall back and play from target time.
+  playMode = 'normal';
+  sendCmd({ type: 'EXPECT_BACKGROUND', enabled: true, timeoutMs: 15000 });
+  const blobUrl3 = sandbox.URL.createObjectURL(new Blob([new Uint8Array([0x49, 0x44, 0x33, 6])], { type: 'audio/mpeg' }));
+  const audio3 = new FakeHTMLMediaElement();
+  audio3.src = blobUrl3;
+  audio3.currentSrc = blobUrl3;
+  await audio3.play();
+  await Promise.resolve();
+  assert.equal(audio3.paused, true);
+  assert.equal(lastState().dismissed, true);
+
+  playMode = 'reject-target';
+  rejectTarget = audio3;
+  sendCmd({ type: 'SEEK', time: 31, play: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  const fb = played[played.length - 1];
+  assert.notEqual(fb, audio3);
+  assert.equal(fb.currentTime, 31);
+  assert.equal(fb.paused, false);
+  assert.equal(lastState().isFallback, true);
+  assert.equal(lastState().dismissed, false);
+  assert.equal(lastState().backgroundOnly, false);
+  assert.equal(lastState().paused, false);
+});
+
 console.log(`\nAll ${passed} checks passed.`);
