@@ -2123,4 +2123,168 @@ await test('text-seek.js & constants.js handle Gemini Agent/Neon responses: skip
   assert.equal(fallbackMap.entries[0].node, onlyNode);
 });
 
+await test('response-button.js keeps Generating pill & active response across pending waits, clipId handoffs, and hydrated Skill cards', () => {
+  const listeners = new Map();
+  let state = { hasClip: false };
+  let respAText = 'עודכן הוספתי את זה לסקיל וגם לזיכרון כך שמעכשיו בכל פעם שאני מעלה לוח אני מלווה אותו בהסבר מילולי חי';
+  const makeResp = (getText) => ({
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+    parentElement: null,
+    contains: () => false,
+    get textContent() { return getText(); },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 100, bottom: 300, right: 900, width: 700, height: 200 }),
+  });
+  const respA = makeResp(() => respAText);
+  const respB = makeResp(() => 'תשובה שנייה שונה לגמרי בנושא אחר');
+  const listenBtnA = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Listen' : ''),
+    textContent: '',
+    querySelector: () => null,
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return respA;
+      return null;
+    },
+  };
+  const listenBtnB = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Listen' : ''),
+    textContent: '',
+    querySelector: () => null,
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return respB;
+      return null;
+    },
+  };
+  const fakePill = {
+    className: '',
+    dataset: {},
+    style: {},
+    offsetWidth: 96,
+    setAttribute() {},
+    classList: {
+      add(c) {
+        fakePill.className = `${fakePill.className} ${c}`.trim();
+      },
+    },
+  };
+  const fakeLabel = { textContent: '' };
+  const fakeIconWrap = { replaceChildren() {} };
+
+  const ctx = {
+    globalThis: {},
+    URL,
+    window: {
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      innerWidth: 1280,
+      innerHeight: 800,
+    },
+    document: {
+      visibilityState: 'visible',
+      addEventListener() {},
+      dispatchEvent() {},
+      createElementNS: () => ({ setAttribute() {}, appendChild() {} }),
+      querySelectorAll: (sel) => (sel === 'model-response' ? [respA, respB] : []),
+      documentElement: null,
+      body: null,
+    },
+    location: { href: 'https://gemini.google.com/app/chat-1' },
+    KeyboardEvent: class {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/response-button.js'), 'utf8'), ctx);
+
+  const { isSameSpokenText } = ctx.globalThis.__GRT;
+  assert.equal(isSameSpokenText('Yes, Paris.', 'No, London.'), false);
+  assert.equal(
+    isSameSpokenText(
+      respAText,
+      respAText + ' Build a brick-by-brick micro-step mini-course in clear Hebrew with past exams and solutions',
+    ),
+    true,
+  );
+  assert.equal(
+    isSameSpokenText(
+      respAText,
+      'טקסט אחר לחלוטין שנוצר מחדש אחרי לחיצה על כפתור היצירה מחדש ללא קשר לפתיחה הקודמת',
+    ),
+    false,
+  );
+
+  const ctrl = new ctx.globalThis.__GRT.ResponseButtonController({
+    getState: () => state,
+    getPrefs: () => ({ autoGenerate: false }),
+    onExpectBackground() {},
+    onShowPlayer() {},
+  });
+  ctrl.schedulePositionUpdate = () => {};
+  ctrl.ensureMounted = () => true;
+  ctrl.pill = fakePill;
+  ctrl.label = fakeLabel;
+  ctrl.iconWrap = fakeIconWrap;
+  ctrl.hoveredResponseEl = respA;
+
+  const fireClick = (target) => {
+    for (const fn of listeners.get('click') || []) fn({ target });
+  };
+
+  // 1. Clicking Listen clears transient "Starting…" and shows yellow "Generating…" while waiting for clipId.
+  ctrl.feedbackText = 'Starting…';
+  fireClick(listenBtnA);
+  ctrl.renderButton();
+  assert.equal(fakeLabel.textContent, 'Generating…');
+  assert.ok(fakePill.className.includes('is-generating'));
+
+  // 2. First clipId binds respA and keeps "Generating…".
+  state = { hasClip: true, clipId: 1, generating: true, paused: true, ended: false };
+  ctrl.onStateUpdate(state);
+  ctrl.renderButton();
+  assert.equal(ctrl.getActiveResponseEl(), respA);
+  assert.equal(fakeLabel.textContent, 'Generating…');
+
+  // 3. Second clipId arriving while previous clip was still generating preserves respA binding.
+  state = { hasClip: true, clipId: 2, generating: true, paused: true, ended: false };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), respA);
+  ctrl.renderButton();
+  assert.equal(fakeLabel.textContent, 'Generating…');
+
+  // 4. Hydrating bottom Skill card description does NOT drop respA binding.
+  respAText += ' Build a brick-by-brick micro-step mini-course in clear Hebrew with past exams and solutions';
+  assert.equal(ctrl.getActiveResponseEl(), respA);
+
+  // 5. Once finished generating, an unrelated unclicked clipId clears binding instead of sticking to respA.
+  state = { hasClip: true, clipId: 2, generating: false, paused: false, ended: false };
+  ctrl.onStateUpdate(state);
+  state = { hasClip: true, clipId: 3, generating: false, paused: false, ended: false };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), null);
+
+  // 6. Clicking Listen on respB shows "Generating…" on respB and binds clipId 4 to respB.
+  ctrl.hoveredResponseEl = respB;
+  fireClick(listenBtnB);
+  ctrl.renderButton();
+  assert.equal(fakeLabel.textContent, 'Generating…');
+  state = { hasClip: true, clipId: 4, generating: true, paused: true, ended: false };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), respB);
+});
+
 console.log(`\nAll ${passed} checks passed.`);

@@ -7,7 +7,7 @@
   'use strict';
 
   const GRT = (globalThis.__GRT = globalThis.__GRT || {});
-  const { formatTime, getSpokenTextSignature } = GRT;
+  const { formatTime, getSpokenTextSignature, isSameSpokenText } = GRT;
 
   const RESPONSE_SELECTORS = [
     'model-response',
@@ -25,7 +25,9 @@
   const AUTO_GEN_MIN_TEXT_LEN = 12;
   const MENU_WAIT_MS = 1200;
   const MENU_TRACK_TIMEOUT_MS = 15_000;
-  const PENDING_AUDIO_TIMEOUT_MS = 30_000;
+  const PENDING_AUDIO_TIMEOUT_MS = 90_000;
+  const PENDING_UI_TIMEOUT_MS = 45_000;
+  const GENERATING_HANDOFF_MS = 30_000;
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   function createSvg(nodes, attrs) {
@@ -371,6 +373,8 @@
       this.activeAudioResponseEl = null;
       this.activeAudioTextSig = '';
       this.activeClipId = null;
+      this.activeClipWasGenerating = false;
+      this.activeClipBoundAtMs = 0;
       this.pendingAudioResponseEl = null;
       this.pendingAudioTextSig = '';
       this.pendingAudioAtMs = 0;
@@ -702,8 +706,17 @@
       this.lastMenuAtMs = 0;
     }
 
+    clearFeedback() {
+      if (this.feedbackTimer !== null) {
+        clearTimeout(this.feedbackTimer);
+        this.feedbackTimer = null;
+      }
+      this.feedbackText = null;
+    }
+
     setPendingAudioResponse(respEl) {
       if (!respEl) return;
+      this.clearFeedback();
       this.pendingAudioResponseEl = respEl;
       this.pendingAudioTextSig = getSpokenTextSignature ? getSpokenTextSignature(respEl) : '';
       this.pendingAudioAtMs = Date.now();
@@ -741,7 +754,10 @@
       if (!el || !el.isConnected) return null;
       if (this.activeAudioTextSig && getSpokenTextSignature) {
         const currentSig = getSpokenTextSignature(el);
-        if (currentSig !== this.activeAudioTextSig) {
+        const matches = isSameSpokenText
+          ? isSameSpokenText(this.activeAudioTextSig, currentSig)
+          : currentSig === this.activeAudioTextSig;
+        if (!matches) {
           return null;
         }
       }
@@ -788,26 +804,49 @@
     onStateUpdate(state) {
       if (!state || !state.hasClip) {
         this.activeClipId = null;
+        this.activeClipWasGenerating = false;
+        this.activeClipBoundAtMs = 0;
         this.clearActiveAudio();
         this.pendingAudioResponseEl = null;
         this.pendingAudioTextSig = '';
         this.pendingAudioAtMs = 0;
       } else if (state.clipId !== this.activeClipId) {
+        const now = Date.now();
         const hasFreshPending = Boolean(
           this.pendingAudioResponseEl &&
           this.pendingAudioResponseEl.isConnected &&
-          Date.now() - this.pendingAudioAtMs < PENDING_AUDIO_TIMEOUT_MS,
+          now - this.pendingAudioAtMs < PENDING_AUDIO_TIMEOUT_MS,
+        );
+        const activeMatchesText = Boolean(
+          this.activeAudioResponseEl &&
+          this.activeAudioResponseEl.isConnected &&
+          (!this.activeAudioTextSig || !getSpokenTextSignature || (
+            isSameSpokenText
+              ? isSameSpokenText(this.activeAudioTextSig, getSpokenTextSignature(this.activeAudioResponseEl))
+              : getSpokenTextSignature(this.activeAudioResponseEl) === this.activeAudioTextSig
+          )),
+        );
+        // Preserve binding across silent-preload -> real-stream clipId handoffs within 15s when no new Listen was clicked.
+        const isGeneratingHandoff = Boolean(
+          !hasFreshPending &&
+          this.activeClipWasGenerating &&
+          activeMatchesText &&
+          now - this.activeClipBoundAtMs < GENERATING_HANDOFF_MS,
         );
         this.activeClipId = state.clipId;
+        this.activeClipBoundAtMs = now;
+        this.activeClipWasGenerating = Boolean(state.generating);
         if (hasFreshPending) {
           this.activeAudioResponseEl = this.pendingAudioResponseEl;
           this.activeAudioTextSig = this.pendingAudioTextSig;
-        } else {
+        } else if (!isGeneratingHandoff) {
           this.clearActiveAudio();
         }
         this.pendingAudioResponseEl = null;
         this.pendingAudioTextSig = '';
         this.pendingAudioAtMs = 0;
+      } else {
+        this.activeClipWasGenerating = Boolean(state.generating);
       }
       this.schedulePositionUpdate();
     }
@@ -838,6 +877,8 @@
         // On SPA conversation switch, re-seed existing responses so history isn't auto-generated.
         this.hoveredResponseEl = null;
         if (!keepConnected) {
+          this.activeClipWasGenerating = false;
+          this.activeClipBoundAtMs = 0;
           this.clearActiveAudio();
           this.pendingAudioResponseEl = null;
           this.pendingAudioTextSig = '';
@@ -958,6 +999,12 @@
       this.boundResponseEl = target;
       const state = this.getState();
       const isThisActive = Boolean(state && state.hasClip && this.getActiveResponseEl() === target);
+      const isThisPending = Boolean(
+        !isThisActive &&
+        this.pendingAudioResponseEl === target &&
+        target.isConnected &&
+        Date.now() - this.pendingAudioAtMs < PENDING_UI_TIMEOUT_MS,
+      );
 
       let mode = 'idle';
       let labelText = 'Listen';
@@ -970,6 +1017,11 @@
         mode = 'generating';
         labelText = state.backgroundOnly ? 'Generating… (open)' : 'Generating…';
         titleText = 'Preparing audio in background — click to open player';
+        iconKind = 'wave';
+      } else if (isThisPending) {
+        mode = 'generating';
+        labelText = 'Generating…';
+        titleText = 'Generating audio for this response…';
         iconKind = 'wave';
       } else if (isThisActive && !state.paused && !state.ended) {
         mode = 'playing';

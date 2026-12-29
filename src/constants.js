@@ -198,4 +198,37 @@
     const fallback = containers.map((c) => (c && c.textContent) || '').join(' ');
     return fallback.replace(BIDI_ZERO_WIDTH_RE, '').replace(/\s+/g, ' ').trim();
   };
+
+  const SIG_WORD_RE = /[a-z0-9\u0590-\u05FF]+/gi;
+
+  GRT.isSameSpokenText = function isSameSpokenText(savedSig, currentSig) {
+    if (!savedSig) return true;
+    if (!currentSig) return false;
+    if (savedSig === currentSig) return true;
+    const savedWords = savedSig.toLowerCase().match(SIG_WORD_RE) || [];
+    const curWords = currentSig.toLowerCase().match(SIG_WORD_RE) || [];
+    if (savedWords.length === 0 || curWords.length === 0) return false;
+    // Short replies must match exactly so e.g. "Yes, Paris" vs "No, London" never collides.
+    if (Math.min(savedWords.length, curWords.length) < 6) {
+      if (savedWords.length !== curWords.length) return false;
+      for (let i = 0; i < savedWords.length; i++) {
+        if (savedWords[i] !== curWords[i]) return false;
+      }
+      return true;
+    }
+    const lenRatio = Math.min(savedWords.length, curWords.length) / Math.max(savedWords.length, curWords.length);
+    const savedSet = new Set(savedWords);
+    const curSet = new Set(curWords);
+    let overlap = 0;
+    for (const w of savedSet) {
+      if (curSet.has(w)) overlap += 1;
+    }
+    const union = savedSet.size + curSet.size - overlap;
+    if (lenRatio >= 0.65 && union > 0 && overlap / union >= 0.72) return true;
+    // Allow peripheral content (e.g. a Skill card description) hydrating later if the opening & prose remain intact.
+    const minUnique = Math.min(savedSet.size, curSet.size);
+    const savedHead = savedWords.slice(0, 6).join(' ');
+    const curHead = curWords.slice(0, 6).join(' ');
+    return minUnique >= 10 && savedHead === curHead && overlap / minUnique >= 0.9;
+  };
 })();
