@@ -142,12 +142,37 @@
     return out;
   }
 
+  function hasUsableText(el) {
+    if (!el) return false;
+    if (typeof el.textContent !== 'string') return true; // Keep minimal mock nodes without textContent.
+    return el.textContent.trim().length > 0;
+  }
+
+  function sortInDocumentOrder(list) {
+    if (list.length <= 1) return list;
+    return list.slice().sort((a, b) => {
+      if (!a || !b || typeof a.compareDocumentPosition !== 'function') return 0;
+      const pos = a.compareDocumentPosition(b);
+      if (pos & 4) return -1; // Node.DOCUMENT_POSITION_FOLLOWING
+      if (pos & 2) return 1;  // Node.DOCUMENT_POSITION_PRECEDING
+      return 0;
+    });
+  }
+
   GRT.getSpokenContainers = function getSpokenContainers(respEl) {
     if (!respEl) return [];
-    const primary = allNonSkippedMatches(respEl, 'message-content, .model-response-text');
-    if (primary.length > 0) return primary;
-    const secondary = allNonSkippedMatches(respEl, '.markdown');
-    if (secondary.length > 0) return secondary;
+    const primary = allNonSkippedMatches(respEl, 'message-content, .model-response-text').filter(hasUsableText);
+    const secondary = allNonSkippedMatches(respEl, '.markdown').filter((el) => {
+      if (!hasUsableText(el)) return false;
+      for (const p of primary) {
+        if (p === el) return false;
+        if (typeof p.contains === 'function' && p.contains(el)) return false;
+        if (typeof el.contains === 'function' && el.contains(p)) return false;
+      }
+      return true;
+    });
+    const combined = sortInDocumentOrder(dedupeContainers(primary.concat(secondary)));
+    if (combined.length > 0) return combined;
     return [respEl];
   };
 

@@ -255,6 +255,14 @@
     return false;
   }
 
+  function isEditablePointerTarget(event) {
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [event.target];
+    for (const node of path) {
+      if (isEditableElement(node)) return true;
+    }
+    return false;
+  }
+
   const responseButton = ResponseButtonController
     ? new ResponseButtonController({
       getState: () => lastState,
@@ -270,6 +278,7 @@
       getActiveResponseEl: () => (responseButton ? responseButton.getActiveResponseEl() : null),
       onSeek: (time) => postToHook({ type: 'SEEK', time, play: true, clipId: lastState.clipId }),
       isEditableEventTarget,
+      isEditablePointerTarget,
     })
     : null;
 

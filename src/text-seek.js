@@ -684,20 +684,61 @@
     return false;
   }
 
-  function caretFromPoint(x, y) {
+  function caretFromPoint(x, y, fallbackContainer) {
+    let result = null;
     if (typeof document.caretPositionFromPoint === 'function') {
       const pos = document.caretPositionFromPoint(x, y);
       if (pos && pos.offsetNode) {
-        return { node: pos.offsetNode, offset: pos.offset };
+        if (pos.offsetNode.nodeType === 3) {
+          return { node: pos.offsetNode, offset: pos.offset };
+        }
+        result = { node: pos.offsetNode, offset: pos.offset };
       }
     }
     if (typeof document.caretRangeFromPoint === 'function') {
       const range = document.caretRangeFromPoint(x, y);
       if (range && range.startContainer) {
-        return { node: range.startContainer, offset: range.startOffset };
+        if (range.startContainer.nodeType === 3) {
+          return { node: range.startContainer, offset: range.startOffset };
+        }
+        if (!result) result = { node: range.startContainer, offset: range.startOffset };
       }
     }
-    return null;
+    // If the browser returned an Element node instead of a Text node, resolve the nearest text node inside it.
+    if (result && result.node && result.node.nodeType === 1) {
+      const el = result.node;
+      if (el.childNodes && el.childNodes[result.offset] && el.childNodes[result.offset].nodeType === 3) {
+        return { node: el.childNodes[result.offset], offset: 0 };
+      }
+      if (fallbackContainer && typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined' && typeof document.createRange === 'function') {
+        try {
+          const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+          let best = null;
+          let bestDist = Infinity;
+          let n;
+          while ((n = walker.nextNode())) {
+            if (!n.nodeValue || !n.nodeValue.trim() || !fallbackContainer.contains(n)) continue;
+            const r = document.createRange();
+            if (typeof r.selectNodeContents !== 'function') continue;
+            r.selectNodeContents(n);
+            const rects = r.getClientRects ? r.getClientRects() : [];
+            for (const rect of rects) {
+              const dx = x < rect.left ? rect.left - x : (x > rect.right ? x - rect.right : 0);
+              const dy = y < rect.top ? rect.top - y : (y > rect.bottom ? y - rect.bottom : 0);
+              const d = Math.hypot(dx, dy);
+              if (d < bestDist) {
+                bestDist = d;
+                best = { node: n, offset: 0 };
+              }
+            }
+          }
+          if (best && bestDist <= 28) return best;
+        } catch {
+          // Ignore fallback errors.
+        }
+      }
+    }
+    return result;
   }
 
   function getWordBounds(text, offset) {
@@ -884,6 +925,9 @@
         : null;
       this.onSeek = options.onSeek;
       this.isEditableEventTarget = options.isEditableEventTarget;
+      this.isEditablePointerTarget = typeof options.isEditablePointerTarget === 'function'
+        ? options.isEditablePointerTarget
+        : options.isEditableEventTarget;
       this.overlay = new TextSeekOverlay();
       this.activeResponseEl = null;
       this.pauses = [];
@@ -957,51 +1001,61 @@
       return el && el.isConnected ? el : null;
     }
 
-    resolveTargetAtPoint(x, y, rawEventTarget) {
+    resolveTargetAtPoint(x, y, rawEventTarget, debugInfo) {
+      const fail = (reason, extra) => {
+        if (debugInfo) {
+          debugInfo.reason = reason;
+          if (extra) Object.assign(debugInfo, extra);
+        }
+        return null;
+      };
       const state = this.getState();
-      if (!canSeekState(state)) return null;
+      if (!canSeekState(state)) return fail('state-cannot-seek', { hasClip: Boolean(state && state.hasClip), liveDead: Boolean(state && state.liveDead) });
 
       const activeResp = this.getResolvedActiveResponse();
-      if (!activeResp) return null;
+      if (!activeResp) return fail('no-active-response');
 
       const elUnder = document.elementFromPoint(x, y);
-      if (!elUnder || isInteractiveTarget(elUnder)) return null;
+      if (!elUnder) return fail('no-el-under');
+      if (isInteractiveTarget(elUnder)) return fail('interactive-el', { elTag: elUnder.tagName || '' });
 
       // Strictly bind Alt hover / Alt+Click to the response whose audio is currently loaded/playing.
-      if (!activeResp.contains(elUnder)) return null;
+      if (!activeResp.contains(elUnder)) return fail('outside-active-response', { elTag: elUnder.tagName || '', respTag: activeResp.tagName || '' });
       const underOwner = findClosestResponseOwner(elUnder);
-      if (underOwner && underOwner !== activeResp) return null;
+      if (underOwner && underOwner !== activeResp) return fail('foreign-owner', { elTag: elUnder.tagName || '', ownerTag: underOwner.tagName || '' });
 
       const containers = getSpokenContainers(activeResp);
       const container = containers.find((c) => c && c.contains(elUnder));
-      if (!container) return null;
+      if (!container) return fail('outside-spoken-containers', { elTag: elUnder.tagName || '', containersCount: containers.length });
 
       if (rawEventTarget) {
         const eventEl = rawEventTarget.nodeType === 1 ? rawEventTarget : rawEventTarget.parentElement;
-        if (!eventEl || isInteractiveTarget(eventEl)) return null;
-        if (!activeResp.contains(eventEl) || !container.contains(eventEl)) return null;
+        if (!eventEl || isInteractiveTarget(eventEl)) return fail('interactive-event-target');
+        if (!activeResp.contains(eventEl) || !container.contains(eventEl)) return fail('event-target-mismatch', { eventTag: eventEl.tagName || '' });
         const eventOwner = findClosestResponseOwner(eventEl);
-        if (eventOwner && eventOwner !== activeResp) return null;
+        if (eventOwner && eventOwner !== activeResp) return fail('event-target-foreign-owner');
       }
 
-      const caret = caretFromPoint(x, y);
-      if (!caret || caret.node.nodeType !== 3 || !container.contains(caret.node)) return null;
+      const caret = caretFromPoint(x, y, container);
+      if (!caret || caret.node.nodeType !== 3 || !container.contains(caret.node)) {
+        return fail('no-text-caret', { caretType: caret && caret.node ? caret.node.nodeType : 0, inContainer: Boolean(caret && caret.node && container.contains(caret.node)) });
+      }
 
       const map = this.getSpeechMap(containers, state.clipId);
-      if (map.totalWeight <= 0) return null;
+      if (map.totalWeight <= 0) return fail('empty-speech-map', { containersCount: containers.length });
 
       const entry = map.entries.find((e) => e.node === caret.node);
-      if (!entry) return null;
+      if (!entry) return fail('caret-not-in-speech-map', { entriesCount: map.entries.length, elTag: elUnder.tagName || '' });
 
       const bounds = getWordBounds(entry.text, caret.offset);
       const wordRange = document.createRange();
       wordRange.setStart(entry.node, bounds.start);
       wordRange.setEnd(entry.node, bounds.end);
       const rects = Array.from(wordRange.getClientRects());
-      if (rects.length === 0) return null;
+      if (rects.length === 0) return fail('no-word-rects');
 
       // Require pointer to actually be near the highlighted word (avoids jumping from empty margins).
-      if (!rects.some((r) => rectContainsPointNear(r, x, y, 22))) return null;
+      if (!rects.some((r) => rectContainsPointNear(r, x, y, 22))) return fail('pointer-too-far-from-word');
 
       const targetWeight = entry.startWeight + entry.charOffsets[bounds.start];
       const topRect = rects[0];
@@ -1009,6 +1063,7 @@
       const anchorY = topRect.top;
 
       if (!state.durationIsFinite || !state.duration || state.duration <= 0) {
+        if (debugInfo) debugInfo.reason = 'duration-not-finite';
         return {
           rects,
           anchorX,
@@ -1140,9 +1195,10 @@
       }, { passive: true, capture: true });
 
       // Suppress browser Alt+Click download/selection behavior ONLY when jumping on valid response text.
+      // Check only the clicked target (not document.activeElement) so Alt+Click still works while the prompt box stays focused.
       window.addEventListener('mousedown', (event) => {
         if (event.button !== 0 || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-        if (this.isEditableEventTarget(event)) return;
+        if (this.isEditablePointerTarget(event)) return;
         const rawTarget = (typeof event.composedPath === 'function' ? event.composedPath()[0] : null) || event.target;
         const target = this.resolveTargetAtPoint(event.clientX, event.clientY, rawTarget);
         if (!target || !target.canJump) return;
@@ -1152,10 +1208,16 @@
 
       window.addEventListener('click', (event) => {
         if (event.button !== 0 || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-        if (this.isEditableEventTarget(event)) return;
+        if (this.isEditablePointerTarget(event)) return;
         const rawTarget = (typeof event.composedPath === 'function' ? event.composedPath()[0] : null) || event.target;
-        const target = this.resolveTargetAtPoint(event.clientX, event.clientY, rawTarget);
-        if (!target || !target.canJump) return;
+        const debugInfo = {};
+        const target = this.resolveTargetAtPoint(event.clientX, event.clientY, rawTarget, debugInfo);
+        if (!target || !target.canJump) {
+          if (typeof console !== 'undefined' && typeof console.info === 'function' && debugInfo.reason && debugInfo.reason !== 'state-cannot-seek') {
+            console.info('[GRT] Alt+Click skipped:', debugInfo);
+          }
+          return;
+        }
         event.preventDefault();
         event.stopPropagation();
         this.overlay.hide();

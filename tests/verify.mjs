@@ -2287,4 +2287,126 @@ await test('response-button.js keeps Generating pill & active response across pe
   assert.equal(ctrl.getActiveResponseEl(), respB);
 });
 
+await test('text-seek.js & constants.js allow Alt+Click while prompt box is focused, include sibling .markdown beside empty/trace message-content, and resolve Element carets', () => {
+  const listeners = new Map();
+  const proseNode = { nodeType: 3, nodeValue: 'עודכן — הוספתי את זה לסקיל.' };
+  const pEl = { nodeType: 1, tagName: 'P', getAttribute: () => null, childNodes: [proseNode] };
+  const emptyMsg = {
+    nodeType: 1,
+    tagName: 'MESSAGE-CONTENT',
+    isConnected: true,
+    textContent: '   ',
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    contains: () => false,
+  };
+  const siblingMd = {
+    nodeType: 1,
+    tagName: 'DIV',
+    isConnected: true,
+    textContent: proseNode.nodeValue,
+    classList: { contains: (c) => c === 'markdown' },
+    getAttribute: () => null,
+    contains: (n) => n === siblingMd || n === pEl || n === proseNode,
+  };
+  const resp = {
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+    contains: (n) => n === resp || emptyMsg.contains(n) || siblingMd.contains(n),
+    querySelectorAll(sel) {
+      if (sel.includes('message-content')) return [emptyMsg];
+      if (sel === '.markdown') return [siblingMd];
+      return [];
+    },
+    getAttribute: () => null,
+  };
+  pEl.parentElement = siblingMd;
+  proseNode.parentElement = pEl;
+  pEl.closest = (sel) => (sel === 'model-response' ? resp : null);
+
+  const fakeRect = { left: 100, top: 200, right: 260, bottom: 222, width: 160, height: 22 };
+  let walked = false;
+  const ctx = {
+    globalThis: {},
+    performance: { now: () => 1000 },
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    window: {
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener() {},
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible', backgroundColor: 'rgba(0,0,0,0)', borderTopLeftRadius: '0px', borderTopWidth: '0px', cursor: 'text' }),
+    },
+    document: {
+      hidden: false,
+      addEventListener() {},
+      documentElement: null,
+      body: null,
+      elementFromPoint: () => pEl,
+      // Simulate caretPositionFromPoint returning an Element node instead of a Text node.
+      caretPositionFromPoint: () => ({ offsetNode: pEl, offset: 0 }),
+      createTreeWalker: () => ({
+        nextNode() {
+          if (walked) return null;
+          walked = true;
+          return proseNode;
+        },
+      }),
+      createRange: () => ({
+        setStart() {},
+        setEnd() {},
+        getClientRects: () => [fakeRect],
+      }),
+    },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_SKIP: 3, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/text-seek.js'), 'utf8'), ctx);
+
+  const sought = [];
+  const state = {
+    hasClip: true,
+    clipId: 1,
+    dismissed: false,
+    paused: true,
+    ended: false,
+    durationIsFinite: true,
+    duration: 109,
+    liveDead: false,
+    canResume: true,
+  };
+  const seeker = new ctx.globalThis.__GRT.TextSeeker({
+    getState: () => state,
+    getActiveResponseEl: () => resp,
+    onSeek: (t) => sought.push(t),
+    // Prompt box is focused (isEditableEventTarget === true), clicked target is prose <p> (isEditablePointerTarget === false).
+    isEditableEventTarget: () => true,
+    isEditablePointerTarget: () => false,
+  });
+
+  let prevented = false;
+  const clickEvt = {
+    button: 0,
+    altKey: true,
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    clientX: 120,
+    clientY: 210,
+    target: pEl,
+    preventDefault() { prevented = true; },
+    stopPropagation() {},
+  };
+  for (const fn of listeners.get('click') || []) fn(clickEvt);
+  assert.equal(prevented, true);
+  assert.equal(sought.length, 1);
+  assert.ok(seeker.resolveTargetAtPoint(120, 210, pEl)?.canJump);
+});
+
 console.log(`\nAll ${passed} checks passed.`);
