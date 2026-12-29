@@ -1911,4 +1911,157 @@ await test('hook.js ignores SEEK with stale clipId and leaves playPromisePending
   assert.equal(audio.paused, false);
 });
 
+await test('text-seek.js & constants.js handle Gemini Agent/Neon responses: skip Complete trace & Skill card, fix hyphens/geresh/inline code, support multi-container prose', () => {
+  const styles = new WeakMap();
+  const ctx = {
+    globalThis: {},
+    window: {
+      addEventListener() {},
+      removeEventListener() {},
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: (el) => styles.get(el) || { display: 'block', visibility: 'visible', backgroundColor: 'rgba(0, 0, 0, 0)', borderTopLeftRadius: '0px', borderTopWidth: '0px', cursor: 'text', webkitLineClamp: 'none', textOverflow: 'clip', overflow: 'visible' },
+    },
+    document: { addEventListener() {}, documentElement: null, body: null },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_SKIP: 3, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/text-seek.js'), 'utf8'), ctx);
+
+  const { getSpokenContainers } = ctx.globalThis.__GRT;
+  const { charWeight, buildSpeechMap, isAgentTraceElement, isStandaloneCardElement } = ctx.globalThis.__GRT.textSeekMath;
+
+  // 1. Word hyphen (small-steps-prep-course) must NOT be weighted as math minus (4.2).
+  assert.ok(charWeight('-', 's', false, 'l') < 0.5, 'word hyphen must be light separator');
+  assert.equal(charWeight('-', '5', false, ' '), 4.2, 'standalone/leading minus must keep math weight');
+  assert.equal(charWeight('−', '5', false, ' '), 4.2, 'unicode minus must keep math weight');
+
+  // 2. Hebrew geresh / gershayim / apostrophe inside words (צ'אט, א', צה"ל) must NOT be weighted as comma pause (2.2).
+  assert.ok(charWeight("'", 'א', false, 'צ') < 0.2, 'Hebrew apostrophe in צ\'אט must be minimal');
+  assert.ok(charWeight('׳', ' ', false, 'א') < 0.2, 'Hebrew geresh must be minimal');
+  assert.ok(charWeight('"', 'ל', false, 'ה') < 0.2, 'Hebrew gershayim in צה"ל must be minimal');
+  assert.ok(charWeight('(', 'פ', false, ' ') < 1.2, 'parenthesis must be lighter than comma');
+  assert.equal(charWeight('—', ' ', false, ' '), 2.2, 'em-dash must keep pause weight');
+
+  // 3. Obfuscated Agent trace ("Complete" block with icon) is detected and skipped.
+  const statusSpan = { nodeType: 1, tagName: 'SPAN', children: [], textContent: 'Complete' };
+  const traceEl = {
+    nodeType: 1,
+    tagName: 'DIV',
+    classList: { contains: () => false },
+    textContent: 'עדכון סקיל ההכנה בצעדים קטנים להסבר לוח במצב מחשב Complete',
+    querySelector: (sel) => (sel.includes('svg') ? {} : null),
+    querySelectorAll: (sel) => (sel.includes('span') ? [statusSpan] : []),
+  };
+  assert.equal(isAgentTraceElement(traceEl), true, 'obfuscated Complete agent trace must be skipped');
+
+  // Normal prose paragraph containing "Complete" must NOT be flagged as agent trace.
+  const proseCompleteP = {
+    nodeType: 1,
+    tagName: 'P',
+    classList: { contains: () => false },
+    textContent: 'Complete',
+    querySelector: () => ({}),
+    querySelectorAll: () => [statusSpan],
+  };
+  assert.equal(isAgentTraceElement(proseCompleteP), false);
+
+  // 4. Obfuscated bottom Skill card (rounded distinct surface + pointer/line-clamp) is detected and skipped.
+  const parentResp = { nodeType: 1, tagName: 'MODEL-RESPONSE' };
+  styles.set(parentResp, { display: 'block', visibility: 'visible', backgroundColor: 'rgb(19, 19, 20)', borderTopLeftRadius: '0px', borderTopWidth: '0px', cursor: 'text' });
+
+  const descClamp = { nodeType: 1, tagName: 'DIV', scrollHeight: 120, clientHeight: 40 };
+  styles.set(descClamp, { display: 'block', webkitLineClamp: '2', textOverflow: 'ellipsis', overflow: 'hidden' });
+
+  const skillCardEl = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: parentResp,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    textContent: 'small-steps-prep-course Build a brick-by-brick micro-step mini-course in clear Hebrew',
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('div') ? [descClamp] : []),
+  };
+  styles.set(skillCardEl, { display: 'flex', visibility: 'visible', backgroundColor: 'rgb(30, 31, 34)', borderTopLeftRadius: '16px', borderTopWidth: '0px', cursor: 'pointer' });
+  assert.equal(isStandaloneCardElement(skillCardEl), true, 'obfuscated Skill card must be skipped');
+
+  // Inline code pill (`small-steps-prep-course`) inside a paragraph must NOT be skipped and must be spoken at normal pace.
+  const inlineCodePill = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: parentResp,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    textContent: 'small-steps-prep-course',
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  styles.set(inlineCodePill, { display: 'inline-flex', visibility: 'visible', backgroundColor: 'rgb(43, 45, 48)', borderTopLeftRadius: '6px', borderTopWidth: '1px', borderTopColor: 'rgba(255,255,255,0.1)', cursor: 'text' });
+  assert.equal(isStandaloneCardElement(inlineCodePill), false, 'inline pill must NOT be skipped as a card');
+
+  // 5. getSpokenContainers excludes semantic agent-steps and skill-card containers, while preserving MULTIPLE prose containers.
+  const semanticTrace = {
+    nodeType: 1,
+    tagName: 'AGENT-STEPS',
+    parentElement: parentResp,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+  };
+  const semanticSkill = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: parentResp,
+    classList: { contains: () => false },
+    getAttribute: (k) => (k === 'data-test-id' ? 'skill-card' : null),
+  };
+  const mdTrace = { nodeType: 1, tagName: 'DIV', parentElement: semanticTrace, classList: { contains: () => false }, getAttribute: () => null };
+  const mdProse1 = { nodeType: 1, tagName: 'MESSAGE-CONTENT', parentElement: parentResp, classList: { contains: () => false }, getAttribute: () => null, contains: () => false };
+  const mdProse2 = { nodeType: 1, tagName: 'MESSAGE-CONTENT', parentElement: parentResp, classList: { contains: () => false }, getAttribute: () => null, contains: () => false };
+  const mdSkill = { nodeType: 1, tagName: 'DIV', parentElement: semanticSkill, classList: { contains: () => false }, getAttribute: () => null };
+  parentResp.querySelectorAll = (sel) => {
+    if (sel.includes('message-content')) return [mdTrace, mdProse1, mdProse2, mdSkill];
+    return [];
+  };
+  const containers = getSpokenContainers(parentResp);
+  assert.deepEqual(Array.from(containers), [mdProse1, mdProse2], 'must keep all prose containers and drop agent-steps/skill-card');
+
+  // 6. buildSpeechMap over multiple containers skips obfuscated trace & skill card nodes and adds inline pill at normal pace.
+  const tTrace = { nodeType: 3, nodeValue: 'עדכון סקיל Complete', parentElement: traceEl };
+  const tProse1 = { nodeType: 3, nodeValue: 'עודכן — הוספתי את זה לסקיל ', parentElement: mdProse1 };
+  const inlineCodeEl = { nodeType: 1, tagName: 'CODE', parentElement: mdProse1, textContent: 'small-steps-prep-course', classList: { contains: () => false }, getAttribute: () => null };
+  styles.set(inlineCodeEl, { display: 'inline', visibility: 'visible' });
+  const tCode = { nodeType: 3, nodeValue: 'small-steps-prep-course', parentElement: inlineCodeEl };
+  const tProse2 = { nodeType: 3, nodeValue: 'תענה לי בזריזות בצ\'אט.', parentElement: mdProse2 };
+  const tSkill = { nodeType: 3, nodeValue: 'Build a brick-by-brick micro-step mini-course', parentElement: skillCardEl };
+
+  const nodeMap = new Map([
+    [mdProse1, [tTrace, tProse1, tCode]],
+    [mdProse2, [tProse2, tSkill]],
+  ]);
+  ctx.document.createTreeWalker = (root, _what, filter) => {
+    const list = nodeMap.get(root) || [];
+    let i = 0;
+    return {
+      nextNode() {
+        while (i < list.length) {
+          const n = list[i++];
+          if (filter.acceptNode(n) === 1) return n;
+        }
+        return null;
+      },
+    };
+  };
+  traceEl.parentElement = mdProse1;
+  skillCardEl.parentElement = mdProse2;
+  const speechMap = buildSpeechMap([mdProse1, mdProse2]);
+  assert.deepEqual(Array.from(speechMap.entries.map((e) => e.node)), [tProse1, tCode, tProse2], 'must include inline code & prose from both containers while excluding trace & skill card');
+  assert.ok(speechMap.breaks.length >= 1, 'must insert block break between separate prose containers');
+  const codeEntry = speechMap.entries.find((e) => e.node === tCode);
+  const codeTotal = codeEntry.charOffsets[codeEntry.charOffsets.length - 1];
+  // 20 Latin letters * 1.0 + 3 hyphens * 0.15 = 20.45 (not 20*0.55 + 3*4.2 = 23.6 with giant hyphen spikes).
+  assert.ok(Math.abs(codeTotal - 20.45) < 0.05, `Expected inline code weight ~20.45, got ${codeTotal}`);
+});
+
 console.log(`\nAll ${passed} checks passed.`);

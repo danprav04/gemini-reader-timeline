@@ -101,6 +101,9 @@
 
   function getResponseTextLength(respEl) {
     if (!respEl) return 0;
+    if (getSpokenTextSignature) {
+      return getSpokenTextSignature(respEl).length;
+    }
     const inner = (respEl.querySelector && respEl.querySelector('message-content, .model-response-text, .markdown')) || respEl;
     const txt = inner.textContent || '';
     return txt.trim().length;

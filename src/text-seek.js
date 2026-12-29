@@ -7,7 +7,11 @@
   'use strict';
 
   const GRT = (globalThis.__GRT = globalThis.__GRT || {});
-  const { formatTime, getSpokenContainer: sharedGetSpokenContainer } = GRT;
+  const {
+    formatTime,
+    getSpokenContainers: sharedGetSpokenContainers,
+    isNonSpokenSemanticElement: sharedIsNonSpokenSemantic,
+  } = GRT;
 
   const RESPONSE_SELECTORS = [
     'model-response',
@@ -60,12 +64,23 @@
   ]);
 
   const INTERACTIVE_TAGS = new Set(['A', 'BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'LABEL', 'SUMMARY']);
+  const PROSE_PROTECTED_TAGS = new Set([
+    'MODEL-RESPONSE', 'MESSAGE-CONTENT', 'PRE', 'CODE', 'CODE-BLOCK',
+    'TABLE', 'THEAD', 'TBODY', 'TR', 'TD', 'TH', 'P', 'LI', 'UL', 'OL',
+    'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'STRONG', 'EM',
+    'B', 'I', 'U', 'S', 'SUP', 'SUB', 'MARK', 'SMALL', 'LABEL', 'SPAN',
+  ]);
+  const TRACE_STATUS_RE = /^(?:complete|completed|finished|done|הושלם|in\s+progress|working\.{0,3}|thinking\.{0,3}|running\.{0,3})$/i;
+  const CARD_PROTECTED_DESCENDANT_SEL = 'message-content, .model-response-text, .markdown, model-response, pre, code-block, table';
 
   const HEBREW_RE = /[\u0590-\u05FF]/;
   const LATIN_RE = /[A-Za-z]/;
   const DIGIT_RE = /[0-9]/;
-  const MATH_SYMBOL_RE = /[=+\-−×÷±≈≠≤≥<>∞∑∏∫√∂∇∆ΔΘΛΞΠΣΦΨΩαβγδεθλμνξπρστυφχψω∈∉⊂⊆∪∩→↔⇒⇔∀∃°^²³]/;
-  const LIGHT_PUNCT_RE = /[,;:–—()[\]{}"'״׳]/;
+  const WORD_CHAR_RE = /[A-Za-z0-9\u0590-\u05FF]/;
+  const MATH_SYMBOL_RE = /[=+−×÷±≈≠≤≥<>∞∑∏∫√∂∇∆ΔΘΛΞΠΣΦΨΩαβγδεθλμνξπρστυφχψω∈∉⊂⊆∪∩→↔⇒⇔∀∃°^²³]/;
+  const PAUSE_PUNCT_RE = /[,;:–—]/;
+  const PAREN_PUNCT_RE = /[()[\]{}]/;
+  const QUOTE_PUNCT_RE = /["'״׳]/;
   const SENTENCE_END_RE = /[.?!׃]/;
   const WHITESPACE_RE = /\s/;
 
@@ -73,34 +88,211 @@
 
   // --- Spoken-weight calculation (exposed for unit tests) ---
 
-  function charWeight(ch, nextCh, isInCodeBlock) {
+  function charWeight(ch, nextCh, isInCodeBlock, prevCh) {
     if (WHITESPACE_RE.test(ch)) return 0.12;
     if (HEBREW_RE.test(ch)) {
-      // Niqqud/cantillation marks are silent combining marks; letters carry ~1.55x Latin duration.
       const code = ch.charCodeAt(0);
+      // Hebrew punctuation geresh/gershayim/maqaf/sof-pasuq live inside U+0590..U+05FF.
+      if (code === 0x05BE) return 0.15; // Maqaf (Hebrew hyphen)
+      if (code === 0x05F3 || code === 0x05F4) {
+        return (prevCh && WORD_CHAR_RE.test(prevCh)) || (nextCh && WORD_CHAR_RE.test(nextCh)) ? 0.05 : 0.2;
+      }
+      if (code === 0x05C3) return 6.5; // Sof pasuq
+      // Niqqud/cantillation marks are silent combining marks; letters carry ~1.55x Latin duration.
       if (code >= 0x0591 && code <= 0x05C7) return 0;
       return isInCodeBlock ? 1.0 : 1.55;
     }
     if (LATIN_RE.test(ch)) return isInCodeBlock ? 0.55 : 1.0;
     if (DIGIT_RE.test(ch)) return 2.1;
+    if (ch === '-') {
+      // Hyphen inside words/slugs (e.g. small-steps-prep-course, brick-by-brick) is a soft separator, not minus.
+      if (prevCh && nextCh && WORD_CHAR_RE.test(prevCh) && WORD_CHAR_RE.test(nextCh)) {
+        return 0.15;
+      }
+      // Standalone/leading minus before a digit or expression (e.g. -5, x - y).
+      return 4.2;
+    }
     if (MATH_SYMBOL_RE.test(ch)) return 4.2;
     if (SENTENCE_END_RE.test(ch)) {
       // Avoid counting decimal points (e.g. 3.14) or abbreviations inside words as sentence breaks.
       if (ch === '.' && nextCh && !WHITESPACE_RE.test(nextCh)) return 0.4;
       return 6.5;
     }
-    if (LIGHT_PUNCT_RE.test(ch)) return 2.2;
+    if (PAUSE_PUNCT_RE.test(ch)) return 2.2;
+    if (PAREN_PUNCT_RE.test(ch)) return 0.7;
+    if (QUOTE_PUNCT_RE.test(ch)) {
+      // Hebrew geresh/gershayim and English apostrophes (e.g. צ'אט, א', צה"ל, don't) are orthographic, not pauses.
+      if ((prevCh && WORD_CHAR_RE.test(prevCh)) || (nextCh && WORD_CHAR_RE.test(nextCh))) return 0.05;
+      return 0.2;
+    }
     return 0.8;
   }
 
-  function isSkippedElement(el) {
+  function hasNonTransparentColor(color) {
+    if (!color || color === 'transparent') return false;
+    const m = /^rgba?\(([^)]+)\)$/i.exec(String(color).trim());
+    if (!m) return true;
+    const parts = m[1].split(',').map((s) => Number(s.trim()));
+    if (parts.length >= 4 && Number.isFinite(parts[3])) {
+      return parts[3] > 0.02;
+    }
+    return true;
+  }
+
+  function hasCardSurface(el, cs) {
+    if (!cs) return false;
+    const radius = parseFloat(cs.borderTopLeftRadius || '0') || 0;
+    const bg = cs.backgroundColor || '';
+    let parentBg = '';
+    try {
+      if (el.parentElement) parentBg = window.getComputedStyle(el.parentElement).backgroundColor || '';
+    } catch {
+      parentBg = '';
+    }
+    const distinctBg = hasNonTransparentColor(bg) && bg !== parentBg;
+    const borderW = parseFloat(cs.borderTopWidth || '0') || 0;
+    const visibleBorder = borderW >= 1 && hasNonTransparentColor(cs.borderTopColor || '');
+    return (distinctBg || visibleBorder) && radius >= 8;
+  }
+
+  function hasClippedTextDescendant(el) {
+    if (!el || typeof el.querySelectorAll !== 'function') return false;
+    let nodes;
+    try {
+      nodes = el.querySelectorAll('div, p, span');
+    } catch {
+      return false;
+    }
+    const limit = Math.min(nodes.length, 24);
+    for (let i = 0; i < limit; i++) {
+      const child = nodes[i];
+      try {
+        const cs = window.getComputedStyle(child);
+        const clamp = cs.webkitLineClamp || cs.getPropertyValue && cs.getPropertyValue('-webkit-line-clamp') || '';
+        if (clamp && clamp !== 'none' && clamp !== '0') return true;
+        if (cs.textOverflow === 'ellipsis') return true;
+        if (
+          (cs.overflow === 'hidden' || cs.overflowY === 'hidden') &&
+          typeof child.scrollHeight === 'number' &&
+          typeof child.clientHeight === 'number' &&
+          child.clientHeight > 0 &&
+          child.scrollHeight > child.clientHeight + 4
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore computed-style errors.
+      }
+    }
+    return false;
+  }
+
+  function containsProtectedProse(el) {
+    if (!el || typeof el.querySelector !== 'function') return false;
+    try {
+      return Boolean(el.querySelector(CARD_PROTECTED_DESCENDANT_SEL));
+    } catch {
+      return false;
+    }
+  }
+
+  function isAgentTraceElement(el) {
+    if (!el || el.nodeType !== 1 || typeof el.querySelectorAll !== 'function') return false;
+    const tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (PROSE_PROTECTED_TAGS.has(tag)) return false;
+    if (el.classList && (el.classList.contains('markdown') || el.classList.contains('model-response-text'))) {
+      return false;
+    }
+    if (containsProtectedProse(el)) return false;
+    const totalLen = (el.textContent || '').trim().length;
+    if (totalLen === 0 || totalLen > 2500) return false;
+    let hasIndicator = false;
+    try {
+      hasIndicator = Boolean(
+        el.querySelector('svg, mat-icon, [fonticon], .google-symbols, .material-symbols-outlined, .material-icons, [aria-expanded], [role="progressbar"], [role="status"], mat-progress-bar, mat-progress-spinner'),
+      );
+    } catch {
+      return false;
+    }
+    if (!hasIndicator) return false;
+    let nodes;
+    try {
+      nodes = el.querySelectorAll('span, div, p, button, [role="status"]');
+    } catch {
+      return false;
+    }
+    const limit = Math.min(nodes.length, 40);
+    for (let i = 0; i < limit; i++) {
+      const n = nodes[i];
+      // Check leaf-ish status labels (e.g. "Complete", "Completed", "הושלם").
+      if (n.children && n.children.length > 1) continue;
+      const txt = (n.textContent || '').trim();
+      if (txt.length > 0 && txt.length <= 24 && TRACE_STATUS_RE.test(txt)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isStandaloneCardElement(el) {
     if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (PROSE_PROTECTED_TAGS.has(tag)) return false;
+    // Allow checking <a>, <div>, <section>, <article>, and custom elements (excluding protected prose/code tags).
+    if (tag !== 'A' && tag !== 'DIV' && tag !== 'SECTION' && tag !== 'ARTICLE' && !tag.includes('-')) {
+      return false;
+    }
+    if (el.classList && (el.classList.contains('markdown') || el.classList.contains('model-response-text') || el.classList.contains('code-block'))) {
+      return false;
+    }
+    if (containsProtectedProse(el)) return false;
+    let cs;
+    try {
+      cs = window.getComputedStyle(el);
+    } catch {
+      return false;
+    }
+    const disp = String(cs.display || '');
+    if (!disp || disp.startsWith('inline') || disp === 'contents' || disp === 'table-row' || disp === 'table-cell') {
+      return false;
+    }
+    if (!hasCardSurface(el, cs)) return false;
+    const role = el.getAttribute && String(el.getAttribute('role') || '').toLowerCase();
+    const isInteractiveCard = (
+      tag === 'A' ||
+      role === 'button' ||
+      role === 'link' ||
+      (el.getAttribute && el.getAttribute('tabindex') === '0') ||
+      cs.cursor === 'pointer'
+    );
+    if (isInteractiveCard) return true;
+    const textLen = (el.textContent || '').trim().length;
+    if (textLen === 0 || textLen > 1800) return false;
+    if (hasClippedTextDescendant(el)) return true;
+    // Non-interactive rounded surface card with an icon/avatar and no <p> prose block.
+    if (typeof el.querySelector === 'function') {
+      try {
+        const hasIconOrImg = Boolean(
+          el.querySelector('svg, mat-icon, img, [fonticon], .google-symbols, .material-symbols-outlined, .material-icons'),
+        );
+        const hasParagraph = Boolean(el.querySelector('p'));
+        if (hasIconOrImg && !hasParagraph) return true;
+      } catch {
+        // Ignore query failures.
+      }
+    }
+    return false;
+  }
+
+  function isSkippedElement(el, stopAt) {
+    if (!el || el.nodeType !== 1) return false;
+    if (sharedIsNonSpokenSemantic && sharedIsNonSpokenSemantic(el)) return true;
     const tag = el.tagName ? el.tagName.toUpperCase() : '';
     if (SKIP_TAGS.has(tag)) return true;
     const ariaHidden = el.getAttribute && el.getAttribute('aria-hidden');
     if (ariaHidden === 'true') return true;
     const role = el.getAttribute && el.getAttribute('role');
-    if (role === 'button' || role === 'toolbar' || role === 'menu') return true;
+    if (role === 'button' || role === 'toolbar' || role === 'menu' || role === 'status' || role === 'progressbar' || role === 'log') return true;
     if (el.classList) {
       for (const cls of SKIP_CLASS_NAMES) {
         if (el.classList.contains(cls)) return true;
@@ -112,6 +304,10 @@
     } catch {
       // Ignore computed-style errors in non-DOM test contexts.
     }
+    // Structural guards catch obfuscated Agent trace ("Complete") and Skill/Attachment cards inside prose containers.
+    if (el !== stopAt && (isAgentTraceElement(el) || isStandaloneCardElement(el))) {
+      return true;
+    }
     return false;
   }
 
@@ -120,9 +316,30 @@
     while (cur && cur !== stopAt) {
       if (cur.nodeType === 1 && cur.tagName) {
         const t = cur.tagName.toUpperCase();
-        if (t === 'PRE' || t === 'CODE') return true;
+        // Only treat block code (<pre> or multi-line/block <code>) as fast code.
+        // Inline <code> pills (e.g. `small-steps-prep-course`) are spoken at normal word pace.
+        if (t === 'PRE') return true;
+        if (t === 'CODE') {
+          if (cur.textContent && cur.textContent.includes('\n')) return true;
+          try {
+            const disp = window.getComputedStyle(cur).display;
+            if (disp === 'block') return true;
+          } catch {
+            // Ignore computed-style errors in non-DOM test contexts.
+          }
+        }
       }
       cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function isInlineDisplay(el) {
+    try {
+      const disp = window.getComputedStyle(el).display;
+      if (disp && (disp.startsWith('inline') || disp === 'contents')) return true;
+    } catch {
+      // Ignore computed-style errors in non-DOM test contexts.
     }
     return false;
   }
@@ -130,18 +347,25 @@
   function findBlockAncestor(node, stopAt) {
     let cur = node && node.nodeType === 1 ? node : node ? node.parentElement : null;
     while (cur && cur !== stopAt) {
-      if (cur.nodeType === 1 && BLOCK_TAGS.has(cur.tagName.toUpperCase())) return cur;
+      if (cur.nodeType === 1 && BLOCK_TAGS.has(cur.tagName.toUpperCase()) && !isInlineDisplay(cur)) {
+        return cur;
+      }
       cur = cur.parentElement;
     }
     return stopAt;
   }
 
   /**
-   * Walks spoken text nodes inside `container`, computing cumulative weights and sentence/block breaks.
+   * Walks spoken text nodes inside `containerOrList` (one container or an ordered array),
+   * computing cumulative weights and sentence/block breaks.
    */
-  function buildSpeechMap(container) {
+  function buildSpeechMap(containerOrList) {
+    const containers = Array.isArray(containerOrList)
+      ? containerOrList.filter(Boolean)
+      : (containerOrList ? [containerOrList] : []);
     const entries = []; // { node, startWeight, charOffsets: Float32Array (len+1) }
     const breaks = [];  // { weight, strength: 1 (sentence) | 2 (block/paragraph) }
+    const seenNodes = new Set();
     let totalWeight = 0;
     let lastBlock = null;
     let sawContentInBlock = false;
@@ -161,57 +385,77 @@
       lastBreakWeight = totalWeight;
     };
 
-    const walker = document.createTreeWalker(
-      container,
-      NodeFilter.SHOW_TEXT,
-      {
-        acceptNode(node) {
-          const text = node.nodeValue;
-          if (!text || !text.trim()) return NodeFilter.FILTER_SKIP;
-          let cur = node.parentElement;
-          while (cur && cur !== container) {
-            if (isSkippedElement(cur)) return NodeFilter.FILTER_REJECT;
-            cur = cur.parentElement;
-          }
-          return NodeFilter.FILTER_ACCEPT;
-        },
-      },
-    );
-
-    let node;
-    while ((node = walker.nextNode())) {
-      const text = node.nodeValue || '';
-      const block = findBlockAncestor(node, container);
-      if (lastBlock && block !== lastBlock && sawContentInBlock) {
+    for (let ci = 0; ci < containers.length; ci++) {
+      const container = containers[ci];
+      if (ci > 0 && sawContentInBlock) {
         pushBreak(totalWeight, 2, 7.5);
         sawContentInBlock = false;
+        lastBlock = null;
       }
-      lastBlock = block;
+      const skipCache = new Map();
+      const checkSkipped = (el) => {
+        if (skipCache.has(el)) return skipCache.get(el);
+        const res = isSkippedElement(el, container);
+        skipCache.set(el, res);
+        return res;
+      };
 
-      const inCode = isInsideCode(node.parentElement, container);
-      const startWeight = totalWeight;
-      const charOffsets = new Float32Array(text.length + 1);
-      charOffsets[0] = 0;
+      const walker = document.createTreeWalker(
+        container,
+        NodeFilter.SHOW_TEXT,
+        {
+          acceptNode(node) {
+            const text = node.nodeValue;
+            if (!text || !text.trim()) return NodeFilter.FILTER_SKIP;
+            let cur = node.parentElement;
+            while (cur && cur !== container) {
+              if (checkSkipped(cur)) return NodeFilter.FILTER_REJECT;
+              cur = cur.parentElement;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        },
+      );
 
-      for (let i = 0; i < text.length; i++) {
-        const ch = text[i];
-        const nextCh = i + 1 < text.length ? text[i + 1] : '';
-        const w = charWeight(ch, nextCh, inCode);
-        totalWeight += w;
-        charOffsets[i + 1] = totalWeight - startWeight;
+      let node;
+      while ((node = walker.nextNode())) {
+        if (seenNodes.has(node)) continue;
+        seenNodes.add(node);
 
-        if (!WHITESPACE_RE.test(ch)) sawContentInBlock = true;
+        const text = node.nodeValue || '';
+        const block = findBlockAncestor(node, container);
+        if (lastBlock && block !== lastBlock && sawContentInBlock) {
+          pushBreak(totalWeight, 2, 7.5);
+          sawContentInBlock = false;
+        }
+        lastBlock = block;
 
-        if (SENTENCE_END_RE.test(ch)) {
-          const isDecimal = ch === '.' && nextCh && !WHITESPACE_RE.test(nextCh);
-          if (!isDecimal && i + 1 < text.length && WHITESPACE_RE.test(nextCh)) {
-            breaks.push({ weight: totalWeight, strength: 1 });
-            lastBreakWeight = totalWeight;
+        const inCode = isInsideCode(node.parentElement, container);
+        const startWeight = totalWeight;
+        const charOffsets = new Float32Array(text.length + 1);
+        charOffsets[0] = 0;
+
+        for (let i = 0; i < text.length; i++) {
+          const ch = text[i];
+          const prevCh = i > 0 ? text[i - 1] : '';
+          const nextCh = i + 1 < text.length ? text[i + 1] : '';
+          const w = charWeight(ch, nextCh, inCode, prevCh);
+          totalWeight += w;
+          charOffsets[i + 1] = totalWeight - startWeight;
+
+          if (!WHITESPACE_RE.test(ch)) sawContentInBlock = true;
+
+          if (SENTENCE_END_RE.test(ch)) {
+            const isDecimal = ch === '.' && nextCh && !WHITESPACE_RE.test(nextCh);
+            if (!isDecimal && i + 1 < text.length && WHITESPACE_RE.test(nextCh)) {
+              breaks.push({ weight: totalWeight, strength: 1 });
+              lastBreakWeight = totalWeight;
+            }
           }
         }
-      }
 
-      entries.push({ node, startWeight, charOffsets, text });
+        entries.push({ node, startWeight, charOffsets, text });
+      }
     }
 
     // Remove trailing break right at the very end of the response.
@@ -591,14 +835,22 @@
     return null;
   }
 
-  function getSpokenContainer(respEl) {
-    if (sharedGetSpokenContainer) return sharedGetSpokenContainer(respEl);
-    if (!respEl || !respEl.querySelector) return respEl;
-    return (
+  function getSpokenContainers(respEl) {
+    if (sharedGetSpokenContainers) return sharedGetSpokenContainers(respEl);
+    if (!respEl || !respEl.querySelector) return respEl ? [respEl] : [];
+    const hit =
       respEl.querySelector('message-content, .model-response-text') ||
       respEl.querySelector('.markdown') ||
-      respEl
-    );
+      respEl;
+    return [hit];
+  }
+
+  function sameContainerList(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
   }
 
   function canSeekState(state) {
@@ -622,7 +874,7 @@
       this.altHeld = false;
       this.lastPointer = null;
       this.cachedMap = null;
-      this.cachedContainer = null;
+      this.cachedContainers = null;
       this.cachedClipId = null;
       this.cachedAtMs = 0;
       this.hoverRafId = null;
@@ -658,23 +910,23 @@
         this.pausesClipId = clipId;
         this.pauses = [];
         this.cachedMap = null;
-        this.cachedContainer = null;
+        this.cachedContainers = null;
         this.cachedClipId = null;
       }
     }
 
-    getSpeechMap(container, clipId) {
+    getSpeechMap(containers, clipId) {
       const now = performance.now();
       if (
-        this.cachedContainer === container &&
+        sameContainerList(this.cachedContainers, containers) &&
         this.cachedClipId === clipId &&
         this.cachedMap &&
         now - this.cachedAtMs < 1500
       ) {
         return this.cachedMap;
       }
-      const map = buildSpeechMap(container);
-      this.cachedContainer = container;
+      const map = buildSpeechMap(containers);
+      this.cachedContainers = containers;
       this.cachedClipId = clipId;
       this.cachedMap = map;
       this.cachedAtMs = now;
@@ -703,8 +955,9 @@
       const underOwner = findClosestResponseOwner(elUnder);
       if (underOwner && underOwner !== activeResp) return null;
 
-      const container = getSpokenContainer(activeResp);
-      if (!container || !container.contains(elUnder)) return null;
+      const containers = getSpokenContainers(activeResp);
+      const container = containers.find((c) => c && c.contains(elUnder));
+      if (!container) return null;
 
       if (rawEventTarget) {
         const eventEl = rawEventTarget.nodeType === 1 ? rawEventTarget : rawEventTarget.parentElement;
@@ -717,7 +970,7 @@
       const caret = caretFromPoint(x, y);
       if (!caret || caret.node.nodeType !== 3 || !container.contains(caret.node)) return null;
 
-      const map = this.getSpeechMap(container, state.clipId);
+      const map = this.getSpeechMap(containers, state.clipId);
       if (map.totalWeight <= 0) return null;
 
       const entry = map.entries.find((e) => e.node === caret.node);
@@ -799,7 +1052,7 @@
       const resp = findResponseContainer(btn);
       if (resp) {
         this.activeResponseEl = resp;
-        this.cachedContainer = null;
+        this.cachedContainers = null;
         this.cachedMap = null;
       }
     }
@@ -895,5 +1148,5 @@
   }
 
   GRT.TextSeeker = TextSeeker;
-  GRT.textSeekMath = { charWeight, mapWeightToTime, buildSpeechMap };
+  GRT.textSeekMath = { charWeight, mapWeightToTime, buildSpeechMap, isAgentTraceElement, isStandaloneCardElement };
 })();

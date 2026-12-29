@@ -48,48 +48,85 @@
   const SPOKEN_SKIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'BUTTON', 'INPUT', 'TEXTAREA',
     'SELECT', 'OPTION', 'MAT-ICON', 'AUDIO', 'VIDEO', 'CANVAS', 'IFRAME',
-    'TEMPLATE', 'MODEL-THOUGHTS',
+    'TEMPLATE', 'MODEL-THOUGHTS', 'THOUGHTS-CONTAINER', 'TOOL-CALL',
+    'TOOL-CALLS', 'AGENT-STEPS', 'ACTION-STEPS', 'TASK-STEPS',
+    'TASK-PROGRESS', 'STEP-LIST', 'EXECUTION-STEPS', 'PROCESSING-STATE',
+    'MAT-EXPANSION-PANEL', 'MAT-EXPANSION-PANEL-HEADER', 'MAT-PROGRESS-BAR',
+    'MAT-PROGRESS-SPINNER', 'SKILL-CARD', 'SKILLS-CARD', 'SKILL-CHIP',
+    'ATTACHMENT-CARD', 'ARTIFACT-CARD', 'SOURCE-CARD', 'SOURCES-CAROUSEL',
+    'CITATION-CARD', 'SOURCE-FOOTNOTE', 'GEM-CARD', 'DRIVE-CARD',
+    'FILE-CARD', 'MESSAGE-ACTIONS', 'RESPONSE-FOOTER', 'SEARCH-ENTRY-POINT',
+    'NAV', 'ASIDE', 'FOOTER', 'DETAILS',
   ]);
-  const SPOKEN_SKIP_CLASSES = [
-    'katex-mathml',
-    'mjx-assistive-mml',
-    'sr-only',
-    'cdk-visually-hidden',
-    'code-block-decoration',
-    'header-container',
-    'response-footer',
-    'action-buttons',
-    'thoughts-container',
-  ];
+  const SPOKEN_SKIP_ROLES = new Set([
+    'button', 'toolbar', 'menu', 'status', 'progressbar', 'log', 'navigation',
+  ]);
+  const NON_SPOKEN_TOKEN_RE = /(?:^|[-_\s])(?:katex-mathml|mjx-assistive-mml|sr-only|cdk-visually-hidden|code-block-decoration|header-container|response-footer|action-buttons|thoughts?-container|model-thoughts?|thought-process|thoughts?-content|thoughts?-wrapper|thinking-(?:panel|container|block|process|header|steps?)|reasoning-(?:panel|container|block|content|steps?)|agent-(?:steps?|trace|progress|actions?|log|status)|task-(?:steps?|progress|log|status|card)|tool-(?:calls?|steps?|trace|use|card|output|result)|execution-(?:trace|steps?|log)|processing-state|step-(?:list|tracker|container|row)|progress-steps?|status-tracker|action-log|chain-of-thought|plan-steps?|work-log|skill-(?:card|chip|preview|attachment|widget|container|banner|footer)|skills-(?:card|list|container)|gem-card|attachment-(?:card|chip|preview|container|list)|artifact-(?:card|chip|preview|container)|file-(?:card|chip|preview|attachment)|drive-(?:card|chip|preview)|source-(?:card|chip|footnote|preview)|sources-(?:card|list|carousel|container)|citation-(?:card|chip|list)|footnote-chip|reference-card|immersive-entry-chip|canvas-card|generated-image|image-card|chart-card|widget-card|suggestion-card|follow-?up|related-prompts?|message-actions|feedback-buttons|extension-header|attribution-container|grounding-chips?|search-entry-point|google-search-widget)(?:$|[-_\s])/i;
   const BIDI_ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
 
-  function isThoughtsNode(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName ? el.tagName.toUpperCase() : '';
-    if (tag === 'MODEL-THOUGHTS') return true;
-    const testId = el.getAttribute && el.getAttribute('data-test-id');
-    if (testId === 'model-thoughts') return true;
-    if (el.classList && el.classList.contains('thoughts-container')) return true;
+  function hasNonSpokenClass(el) {
+    if (!el.classList) return false;
+    if (typeof el.classList[Symbol.iterator] === 'function') {
+      for (const cls of el.classList) {
+        if (NON_SPOKEN_TOKEN_RE.test(cls)) return true;
+      }
+      return false;
+    }
+    const rawCls = typeof el.className === 'string' ? el.className : '';
+    if (rawCls && NON_SPOKEN_TOKEN_RE.test(rawCls)) return true;
     return false;
   }
 
-  function isInsideThoughts(el, stopAt) {
+  GRT.isNonSpokenSemanticElement = function isNonSpokenSemanticElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = el.tagName ? el.tagName.toUpperCase() : '';
+    if (SPOKEN_SKIP_TAGS.has(tag)) return true;
+    if (tag && NON_SPOKEN_TOKEN_RE.test(tag)) return true;
+    const ariaHidden = el.getAttribute && el.getAttribute('aria-hidden');
+    if (ariaHidden === 'true') return true;
+    const role = el.getAttribute && el.getAttribute('role');
+    if (role && SPOKEN_SKIP_ROLES.has(String(role).toLowerCase())) return true;
+    const testId = el.getAttribute && el.getAttribute('data-test-id');
+    if (testId && NON_SPOKEN_TOKEN_RE.test(String(testId))) return true;
+    if (hasNonSpokenClass(el)) return true;
+    return false;
+  };
+
+  function isInsideNonSpoken(el, stopAt) {
     let cur = el;
     while (cur && cur !== stopAt) {
-      if (isThoughtsNode(cur)) return true;
+      if (GRT.isNonSpokenSemanticElement(cur)) return true;
       cur = cur.parentElement;
     }
     return false;
   }
 
-  function firstNonThoughtMatch(root, selector) {
+  function dedupeContainers(list) {
+    if (list.length <= 1) return list;
+    return list.filter((el, idx) => {
+      for (let j = 0; j < list.length; j++) {
+        if (j === idx) continue;
+        const other = list[j];
+        if (other && typeof other.contains === 'function' && other !== el && other.contains(el)) {
+          // Keep the outermost prose container when e.g. .model-response-text is inside message-content.
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  function allNonSkippedMatches(root, selector) {
+    const out = [];
     if (typeof root.querySelectorAll === 'function') {
       try {
         const list = root.querySelectorAll(selector);
         for (const el of list) {
-          if (!isInsideThoughts(el, root)) return el;
+          if (!isInsideNonSpoken(el, root) && !GRT.isNonSpokenSemanticElement(el)) {
+            out.push(el);
+          }
         }
-        return null;
+        return dedupeContainers(out);
       } catch {
         // Fall through to querySelector fallback.
       }
@@ -97,72 +134,66 @@
     if (typeof root.querySelector === 'function') {
       try {
         const hit = root.querySelector(selector);
-        if (hit && !isInsideThoughts(hit, root)) return hit;
+        if (hit && !isInsideNonSpoken(hit, root) && !GRT.isNonSpokenSemanticElement(hit)) {
+          out.push(hit);
+        }
       } catch {
         // Ignore selector errors.
       }
     }
-    return null;
+    return out;
   }
 
-  GRT.getSpokenContainer = function getSpokenContainer(respEl) {
-    if (!respEl) return respEl;
-    return (
-      firstNonThoughtMatch(respEl, 'message-content, .model-response-text') ||
-      firstNonThoughtMatch(respEl, '.markdown') ||
-      respEl
-    );
+  GRT.getSpokenContainers = function getSpokenContainers(respEl) {
+    if (!respEl) return [];
+    const primary = allNonSkippedMatches(respEl, 'message-content, .model-response-text');
+    if (primary.length > 0) return primary;
+    const secondary = allNonSkippedMatches(respEl, '.markdown');
+    if (secondary.length > 0) return secondary;
+    return [respEl];
   };
 
-  function isSkippedForSignature(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const tag = el.tagName ? el.tagName.toUpperCase() : '';
-    if (SPOKEN_SKIP_TAGS.has(tag)) return true;
-    const ariaHidden = el.getAttribute && el.getAttribute('aria-hidden');
-    if (ariaHidden === 'true') return true;
-    const role = el.getAttribute && el.getAttribute('role');
-    if (role === 'button' || role === 'toolbar' || role === 'menu') return true;
-    const testId = el.getAttribute && el.getAttribute('data-test-id');
-    if (testId === 'model-thoughts') return true;
-    if (el.classList) {
-      for (const cls of SPOKEN_SKIP_CLASSES) {
-        if (el.classList.contains(cls)) return true;
-      }
-    }
-    return false;
-  }
+  GRT.getSpokenContainer = function getSpokenContainer(respEl) {
+    const list = GRT.getSpokenContainers(respEl);
+    return list.length > 0 ? list[0] : respEl;
+  };
 
   GRT.getSpokenTextSignature = function getSpokenTextSignature(respEl) {
     if (!respEl) return '';
-    const container = GRT.getSpokenContainer(respEl);
-    if (!container) return '';
-    let raw = '';
-    if (typeof document !== 'undefined' && typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
-      try {
-        const parts = [];
-        const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
-          acceptNode(node) {
-            const val = node.nodeValue;
-            if (!val || !val.trim()) return NodeFilter.FILTER_SKIP;
-            let cur = node.parentElement;
-            while (cur && cur !== container) {
-              if (isSkippedForSignature(cur)) return NodeFilter.FILTER_REJECT;
-              cur = cur.parentElement;
+    const containers = GRT.getSpokenContainers(respEl);
+    if (containers.length === 0) return '';
+    const seenNodes = typeof Set !== 'undefined' ? new Set() : null;
+    const allParts = [];
+    for (const container of containers) {
+      if (typeof document !== 'undefined' && typeof document.createTreeWalker === 'function' && typeof NodeFilter !== 'undefined') {
+        try {
+          const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+            acceptNode(node) {
+              const val = node.nodeValue;
+              if (!val || !val.trim()) return NodeFilter.FILTER_SKIP;
+              let cur = node.parentElement;
+              while (cur && cur !== container) {
+                if (GRT.isNonSpokenSemanticElement(cur)) return NodeFilter.FILTER_REJECT;
+                cur = cur.parentElement;
+              }
+              return NodeFilter.FILTER_ACCEPT;
+            },
+          });
+          let node;
+          while ((node = walker.nextNode())) {
+            if (seenNodes) {
+              if (seenNodes.has(node)) continue;
+              seenNodes.add(node);
             }
-            return NodeFilter.FILTER_ACCEPT;
-          },
-        });
-        let node;
-        while ((node = walker.nextNode())) {
-          parts.push(node.nodeValue || '');
+            allParts.push(node.nodeValue || '');
+          }
+        } catch {
+          allParts.push(container.textContent || '');
         }
-        raw = parts.join(' ');
-      } catch {
-        raw = container.textContent || '';
+      } else {
+        allParts.push(container.textContent || '');
       }
-    } else {
-      raw = container.textContent || '';
     }
-    return raw.replace(BIDI_ZERO_WIDTH_RE, '').replace(/\s+/g, ' ').trim();
+    return allParts.join(' ').replace(BIDI_ZERO_WIDTH_RE, '').replace(/\s+/g, ' ').trim();
   };
 })();
