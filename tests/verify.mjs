@@ -1264,6 +1264,7 @@ await test('response-button.js tracks active response per clipId, binds more_hor
   const respA = { nodeType: 1, isConnected: true, querySelectorAll: () => [], getBoundingClientRect: () => ({ top: 100, bottom: 200, width: 400, height: 100 }), parentElement: null };
   const respB = { nodeType: 1, isConnected: true, querySelectorAll: () => [], getBoundingClientRect: () => ({ top: 300, bottom: 400, width: 400, height: 100 }), parentElement: null };
 
+  let moreBtnOwner = null;
   const moreBtnA = {
     nodeType: 1,
     disabled: false,
@@ -1272,7 +1273,7 @@ await test('response-button.js tracks active response per clipId, binds more_hor
     querySelector: (sel) => (sel.includes('fonticon') ? { getAttribute: () => 'more_horiz', textContent: '' } : null),
     closest(sel) {
       if (sel.includes('button')) return this;
-      if (sel === 'model-response') return respA;
+      if (sel === 'model-response') return moreBtnOwner || respA;
       return null;
     },
   };
@@ -1376,6 +1377,538 @@ await test('response-button.js tracks active response per clipId, binds more_hor
   assert.equal(ctrl.getActiveResponseEl(), null, 'must clear immediately on chat switch');
   ctrl.tick();
   assert.equal(ctrl.getActiveResponseEl(), null);
+});
+
+await test('response-button.js never widens to multi-response parent, ignores user-query, guards stale menus, and invalidates on text change', async () => {
+  const listeners = new Map();
+  let currentHref = 'https://gemini.google.com/app/chat-1';
+  let respAText = 'Original spoken reply alpha.';
+  const makeMsg = (getText, extraNodes = []) => ({
+    nodeType: 1,
+    tagName: 'MESSAGE-CONTENT',
+    isConnected: true,
+    get textContent() { return getText(); },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    getAttribute: () => null,
+    extraNodes,
+  });
+  const msgA = makeMsg(() => respAText);
+  const msgB = makeMsg(() => 'Other reply beta.');
+  const thoughtNode = {
+    nodeType: 1,
+    tagName: 'MODEL-THOUGHTS',
+    getAttribute: () => null,
+    classList: { contains: () => false },
+    parentElement: null,
+  };
+  const thoughtMarkdown = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: thoughtNode,
+    getAttribute: () => null,
+    classList: { contains: (c) => c === 'markdown' },
+    textContent: 'Internal thinking text',
+  };
+  const answerMarkdown = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: null,
+    getAttribute: () => null,
+    classList: { contains: (c) => c === 'markdown' },
+    get textContent() { return respAText; },
+  };
+
+  let clickedOtherMore = false;
+  let clickedOtherListen = false;
+  const otherListenBtn = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Listen' : ''),
+    textContent: '',
+    querySelector: () => null,
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return respB;
+      return null;
+    },
+    click() { clickedOtherListen = true; },
+  };
+  const otherMoreBtn = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Show more options' : ''),
+    textContent: '',
+    querySelector: (sel) => (sel.includes('fonticon') ? { getAttribute: () => 'more_horiz', textContent: '' } : null),
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return respB;
+      return null;
+    },
+    click() { clickedOtherMore = true; },
+  };
+  const sharedParent = {
+    nodeType: 1,
+    tagName: 'INFINITE-SCROLLER',
+    querySelectorAll(sel) {
+      if (sel === 'model-response') return [respA, respB];
+      if (sel.includes('button')) return [otherListenBtn, otherMoreBtn];
+      return [];
+    },
+  };
+  const respA = {
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+    parentElement: sharedParent,
+    querySelectorAll(sel) {
+      if (sel.includes('message-content')) return [];
+      if (sel === '.markdown') return [thoughtMarkdown, answerMarkdown];
+      return [];
+    },
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 100, bottom: 200, width: 400, height: 100 }),
+  };
+  const respB = {
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+    parentElement: sharedParent,
+    querySelectorAll(sel) {
+      if (sel.includes('message-content')) return [msgB];
+      if (sel.includes('button')) return [otherListenBtn, otherMoreBtn];
+      return [];
+    },
+    querySelector: () => msgB,
+    getBoundingClientRect: () => ({ top: 300, bottom: 400, width: 400, height: 100 }),
+  };
+  thoughtNode.parentElement = respA;
+  answerMarkdown.parentElement = respA;
+
+  const userQueryListenBtn = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Listen' : ''),
+    textContent: '',
+    querySelector: () => null,
+    closest(sel) {
+      if (sel === 'user-query') return {};
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return respA;
+      return null;
+    },
+  };
+  const directListenA = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Listen' : ''),
+    textContent: '',
+    querySelector: () => null,
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return respA;
+      return null;
+    },
+  };
+  let moreBtnOwner = null;
+  const moreBtnA = {
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? 'Show more options' : ''),
+    textContent: '',
+    querySelector: (sel) => (sel.includes('fonticon') ? { getAttribute: () => 'more_horiz', textContent: '' } : null),
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return moreBtnOwner || respA;
+      return null;
+    },
+  };
+  const menuListenItem = {
+    nodeType: 1,
+    isConnected: true,
+    disabled: false,
+    getAttribute: () => '',
+    textContent: 'Listen',
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ width: 160, height: 36 }),
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel.includes('cdk-overlay-pane')) return {};
+      return null;
+    },
+    click() {},
+  };
+
+  let menuOpen = false;
+  let state = { hasClip: false };
+  const ctx = {
+    globalThis: {},
+    URL,
+    window: {
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      innerWidth: 1280,
+      innerHeight: 800,
+    },
+    document: {
+      visibilityState: 'visible',
+      addEventListener() {},
+      dispatchEvent() {},
+      querySelectorAll(sel) {
+        if (sel.includes('.cdk-overlay-pane [role="menu"]')) return [];
+        if (sel.includes('mat-mdc-menu-panel [role="menuitem"]')) return menuOpen ? [menuListenItem] : [];
+        return [];
+      },
+      documentElement: null,
+      body: null,
+    },
+    location: { get href() { return currentHref; } },
+    KeyboardEvent: class {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/response-button.js'), 'utf8'), ctx);
+
+  const { getSpokenContainer } = ctx.globalThis.__GRT;
+  const { findDirectListenButton, findMoreMenuButton, triggerNativeListen } = ctx.globalThis.__GRT.responseButtonHelpers;
+
+  // 1. getSpokenContainer skips <model-thoughts> markdown and picks the real answer markdown.
+  assert.equal(getSpokenContainer(respA), answerMarkdown);
+
+  // 2. Must NEVER widen into multi-response sharedParent to steal respB's buttons.
+  assert.equal(findDirectListenButton(respA), null);
+  assert.equal(findMoreMenuButton(respA), null);
+  assert.equal(clickedOtherListen, false);
+  assert.equal(clickedOtherMore, false);
+
+  // 3. triggerNativeListen defers onBeforeTrigger until clicking the Listen menu item, and cancels if invalid mid-wait.
+  const events = [];
+  let valid = true;
+  const respWithMore = {
+    nodeType: 1,
+    isConnected: true,
+    parentElement: null,
+    querySelectorAll: () => [moreBtnA],
+    querySelector: () => null,
+  };
+  moreBtnOwner = respWithMore;
+  moreBtnA.click = () => {
+    events.push('more');
+    setTimeout(() => { menuOpen = true; }, 20);
+  };
+  menuListenItem.click = () => { events.push('listen'); };
+  const ok = await triggerNativeListen(respWithMore, true, {
+    isStillValid: () => valid,
+    onBeforeMoreClick: () => events.push('before-more'),
+    onBeforeTrigger: () => events.push('before-trigger'),
+    onMenuDismissed: () => events.push('dismissed'),
+  });
+  assert.equal(ok, true);
+  assert.deepEqual(events, ['before-more', 'more', 'before-trigger', 'listen']);
+
+  // Bail cleanly if URL changes / response detaches while menu is opening.
+  menuOpen = false;
+  events.length = 0;
+  moreBtnA.click = () => {
+    events.push('more');
+    setTimeout(() => { valid = false; menuOpen = true; }, 10);
+  };
+  const cancelled = await triggerNativeListen(respWithMore, true, {
+    isStillValid: () => valid,
+    onBeforeMoreClick: () => events.push('before-more'),
+    onBeforeTrigger: () => events.push('before-trigger'),
+    onMenuDismissed: () => events.push('dismissed'),
+  });
+  assert.equal(cancelled, false);
+  assert.deepEqual(events, ['before-more', 'more', 'dismissed']);
+
+  moreBtnOwner = respA;
+  // 4. Controller ignores user-query Listen, clears lastMenu on Escape / consumption, and invalidates active response on text change.
+  const ctrl = new ctx.globalThis.__GRT.ResponseButtonController({
+    getState: () => state,
+    getPrefs: () => ({ autoGenerate: false }),
+    onExpectBackground() {},
+    onShowPlayer() {},
+  });
+  ctrl.schedulePositionUpdate = () => {};
+  const fireClick = (target) => {
+    for (const fn of listeners.get('click') || []) fn({ target });
+  };
+  const fireKey = (key) => {
+    for (const fn of listeners.get('keydown') || []) fn({ key });
+  };
+
+  fireClick(userQueryListenBtn);
+  state = { hasClip: true, clipId: 1, paused: false, ended: false };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), null, 'user-query Listen must never bind model response');
+
+  // Escape clears lastMenuResponseEl so subsequent overlay click cannot steal Response A.
+  fireClick(moreBtnA);
+  fireKey('Escape');
+  fireClick(menuListenItem);
+  state = { hasClip: true, clipId: 2, paused: false, ended: false };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), null, 'Escape must clear lastMenuResponseEl');
+
+  // Valid click binds Response A; mutating Response A text (regenerate/edit/DOM reuse) invalidates immediately.
+  fireClick(directListenA);
+  state = { hasClip: true, clipId: 3, paused: false, ended: false };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), respA);
+
+  respAText = 'Regenerated completely different reply.';
+  assert.equal(ctrl.getActiveResponseEl(), null, 'mutated/regenerated text must invalidate active response immediately');
+});
+
+await test('text-seek.js rejects mismatched event.target and nested response owner', () => {
+  const listeners = new Map();
+  const textA = { nodeType: 3, nodeValue: 'Active response text.' };
+  const pA = { nodeType: 1, tagName: 'P', getAttribute: () => null };
+  const pOther = { nodeType: 1, tagName: 'P', getAttribute: () => null };
+  const msgA = {
+    nodeType: 1,
+    tagName: 'MESSAGE-CONTENT',
+    isConnected: true,
+    contains: (n) => n === msgA || n === pA || n === textA,
+    querySelector: () => null,
+    getAttribute: () => null,
+  };
+  const respA = {
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+    contains: (n) => n === respA || msgA.contains(n),
+    querySelector: (sel) => (sel.includes('message-content') ? msgA : null),
+    getAttribute: () => null,
+  };
+  const nestedResp = {
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+  };
+  pA.parentElement = msgA;
+  pOther.parentElement = null;
+  let pAOwner = respA;
+  pA.closest = (sel) => (sel === 'model-response' ? pAOwner : null);
+  pOther.closest = () => nestedResp;
+
+  let walked = false;
+  const fakeRect = { left: 100, top: 200, right: 220, bottom: 220, width: 120, height: 20 };
+  const ctx = {
+    globalThis: {},
+    performance: { now: () => 1000 },
+    requestAnimationFrame: (fn) => { fn(); return 1; },
+    window: {
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener() {},
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
+    },
+    document: {
+      hidden: false,
+      addEventListener() {},
+      documentElement: null,
+      body: null,
+      elementFromPoint: () => pA,
+      caretPositionFromPoint: () => ({ offsetNode: textA, offset: 2 }),
+      createTreeWalker: () => ({
+        nextNode() {
+          if (walked) return null;
+          walked = true;
+          return textA;
+        },
+      }),
+      createRange: () => ({ setStart() {}, setEnd() {}, getClientRects: () => [fakeRect] }),
+    },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_SKIP: 3, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/text-seek.js'), 'utf8'), ctx);
+
+  const sought = [];
+  const state = {
+    hasClip: true,
+    clipId: 7,
+    dismissed: false,
+    paused: false,
+    ended: false,
+    durationIsFinite: true,
+    duration: 30,
+    liveDead: false,
+    canResume: true,
+  };
+  const seeker = new ctx.globalThis.__GRT.TextSeeker({
+    getState: () => state,
+    getActiveResponseEl: () => respA,
+    onSeek: (t) => sought.push(t),
+    isEditableEventTarget: () => false,
+  });
+
+  // Event target outside activeResp must be rejected even if elementFromPoint points inside respA.
+  let prevented = false;
+  const fireClick = (target) => {
+    prevented = false;
+    const evt = {
+      button: 0,
+      altKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      shiftKey: false,
+      clientX: 120,
+      clientY: 210,
+      target,
+      preventDefault() { prevented = true; },
+      stopPropagation() {},
+    };
+    for (const fn of listeners.get('click') || []) fn(evt);
+  };
+  fireClick(pOther);
+  assert.equal(prevented, false);
+  assert.equal(sought.length, 0);
+
+  // Nested foreign model-response owner must be rejected.
+  pAOwner = nestedResp;
+  assert.equal(seeker.resolveTargetAtPoint(120, 210, pA), null);
+
+  // Matching owner and target seeks normally.
+  pAOwner = respA;
+  fireClick(pA);
+  assert.equal(prevented, true);
+  assert.equal(sought.length, 1);
+});
+
+await test('hook.js ignores SEEK with stale clipId and leaves playPromisePending untouched on tiny unlock data URL', async () => {
+  const posted = [];
+  const messageListeners = [];
+  let urlSeq = 0;
+
+  class FakeTimeRanges {
+    constructor(ranges = []) { this._ranges = ranges; }
+    get length() { return this._ranges.length; }
+    start(i) { return this._ranges[i][0]; }
+    end(i) { return this._ranges[i][1]; }
+  }
+
+  class FakeHTMLMediaElement {
+    constructor() {
+      this.tagName = 'AUDIO';
+      this.src = '';
+      this.currentSrc = '';
+      this.srcObject = null;
+      this.currentTime = 0;
+      this.duration = 40;
+      this.paused = true;
+      this.ended = false;
+      this.muted = false;
+      this.playbackRate = 1;
+      this.preservesPitch = false;
+      this.readyState = 4;
+      this.networkState = 1;
+      this.buffered = new FakeTimeRanges([[0, 40]]);
+      this.seekable = new FakeTimeRanges([[0, 40]]);
+      this._listeners = new Map();
+    }
+    addEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      list.push(fn);
+      this._listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      this._listeners.set(type, list.filter((f) => f !== fn));
+    }
+    dispatch(type) {
+      for (const fn of (this._listeners.get(type) || []).slice()) fn();
+    }
+    load() {}
+    querySelector() { return null; }
+  }
+  FakeHTMLMediaElement.prototype.play = function () {
+    this.paused = false;
+    this.dispatch('play');
+    return Promise.resolve();
+  };
+  FakeHTMLMediaElement.prototype.pause = function () {
+    this.paused = true;
+    this.dispatch('pause');
+  };
+
+  const sandbox = {
+    HTMLMediaElement: FakeHTMLMediaElement,
+    HTMLAudioElement: FakeHTMLMediaElement,
+    Audio: FakeHTMLMediaElement,
+    URL: { createObjectURL: () => `blob:https://gemini.google.com/cid-${++urlSeq}`, revokeObjectURL() {} },
+    Blob,
+    MediaSource: class { addSourceBuffer() { return {}; } endOfStream() {} },
+    SourceBuffer: class {},
+    ArrayBuffer,
+    Uint8Array,
+    atob,
+    fetch: async () => ({ ok: false }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    document: { body: { appendChild() {} }, documentElement: { appendChild() {} }, createElement: () => ({ style: {}, click() {}, remove() {} }) },
+    window: {
+      location: { origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app' },
+      postMessage(msg) { posted.push(msg); },
+      addEventListener(type, fn) { if (type === 'message') messageListeners.push(fn); },
+    },
+  };
+  sandbox.SourceBuffer.prototype.appendBuffer = function () {};
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/hook.js'), 'utf8'), sandbox);
+
+  const sendCmd = (cmd) => {
+    const evt = {
+      source: sandbox.window,
+      origin: 'https://gemini.google.com',
+      data: Object.assign({ channel: 'gemini-reader-timeline:v1', source: 'ui' }, cmd),
+    };
+    for (const fn of messageListeners) fn(evt);
+  };
+  const lastState = () => [...posted].reverse().find((m) => m.type === 'STATE');
+
+  const blobUrl = sandbox.URL.createObjectURL(new Blob([new Uint8Array([0x49, 0x44, 0x33, 4])], { type: 'audio/mpeg' }));
+  const audio = new FakeHTMLMediaElement();
+  audio.src = blobUrl;
+  audio.currentSrc = blobUrl;
+  await audio.play();
+  await Promise.resolve();
+  assert.equal(lastState().clipId, 1);
+
+  // Tiny silent unlock data URL must not clobber clipId or leave clip generating.
+  const unlock = new FakeHTMLMediaElement();
+  unlock.src = 'data:audio/wav;base64,UklGRg==';
+  unlock.currentSrc = unlock.src;
+  await unlock.play();
+  assert.equal(lastState().clipId, 1);
+
+  // Stale clipId SEEK must be ignored.
+  audio.currentTime = 5;
+  sendCmd({ type: 'SEEK', time: 25, play: true, clipId: 999 });
+  assert.equal(audio.currentTime, 5);
+
+  // Matching clipId SEEK works normally.
+  sendCmd({ type: 'SEEK', time: 18, play: true, clipId: 1 });
+  assert.equal(audio.currentTime, 18);
+  assert.equal(audio.paused, false);
 });
 
 console.log(`\nAll ${passed} checks passed.`);

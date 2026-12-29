@@ -7,7 +7,7 @@
   'use strict';
 
   const GRT = (globalThis.__GRT = globalThis.__GRT || {});
-  const { formatTime } = GRT;
+  const { formatTime, getSpokenContainer: sharedGetSpokenContainer } = GRT;
 
   const RESPONSE_SELECTORS = [
     'model-response',
@@ -16,6 +16,12 @@
     '[data-test-id="model-response"]',
     '.response-container',
     'article',
+  ];
+
+  const RESPONSE_OWNER_SELECTORS = [
+    'model-response',
+    '[data-test-id="model-response"]',
+    '.response-container',
   ];
 
   const SKIP_TAGS = new Set([
@@ -572,7 +578,21 @@
     }
   }
 
+  function findClosestResponseOwner(el) {
+    if (!el || typeof el.closest !== 'function') return null;
+    for (const sel of RESPONSE_OWNER_SELECTORS) {
+      try {
+        const match = el.closest(sel);
+        if (match) return match;
+      } catch {
+        // Ignore invalid selector errors.
+      }
+    }
+    return null;
+  }
+
   function getSpokenContainer(respEl) {
+    if (sharedGetSpokenContainer) return sharedGetSpokenContainer(respEl);
     if (!respEl || !respEl.querySelector) return respEl;
     return (
       respEl.querySelector('message-content, .model-response-text') ||
@@ -603,6 +623,7 @@
       this.lastPointer = null;
       this.cachedMap = null;
       this.cachedContainer = null;
+      this.cachedClipId = null;
       this.cachedAtMs = 0;
       this.hoverRafId = null;
 
@@ -636,16 +657,25 @@
       if (this.pausesClipId !== clipId) {
         this.pausesClipId = clipId;
         this.pauses = [];
+        this.cachedMap = null;
+        this.cachedContainer = null;
+        this.cachedClipId = null;
       }
     }
 
-    getSpeechMap(container) {
+    getSpeechMap(container, clipId) {
       const now = performance.now();
-      if (this.cachedContainer === container && this.cachedMap && now - this.cachedAtMs < 1500) {
+      if (
+        this.cachedContainer === container &&
+        this.cachedClipId === clipId &&
+        this.cachedMap &&
+        now - this.cachedAtMs < 1500
+      ) {
         return this.cachedMap;
       }
       const map = buildSpeechMap(container);
       this.cachedContainer = container;
+      this.cachedClipId = clipId;
       this.cachedMap = map;
       this.cachedAtMs = now;
       return map;
@@ -658,7 +688,7 @@
       return el && el.isConnected ? el : null;
     }
 
-    resolveTargetAtPoint(x, y) {
+    resolveTargetAtPoint(x, y, rawEventTarget) {
       const state = this.getState();
       if (!canSeekState(state)) return null;
 
@@ -670,14 +700,24 @@
 
       // Strictly bind Alt hover / Alt+Click to the response whose audio is currently loaded/playing.
       if (!activeResp.contains(elUnder)) return null;
+      const underOwner = findClosestResponseOwner(elUnder);
+      if (underOwner && underOwner !== activeResp) return null;
 
       const container = getSpokenContainer(activeResp);
       if (!container || !container.contains(elUnder)) return null;
 
+      if (rawEventTarget) {
+        const eventEl = rawEventTarget.nodeType === 1 ? rawEventTarget : rawEventTarget.parentElement;
+        if (!eventEl || isInteractiveTarget(eventEl)) return null;
+        if (!activeResp.contains(eventEl) || !container.contains(eventEl)) return null;
+        const eventOwner = findClosestResponseOwner(eventEl);
+        if (eventOwner && eventOwner !== activeResp) return null;
+      }
+
       const caret = caretFromPoint(x, y);
       if (!caret || caret.node.nodeType !== 3 || !container.contains(caret.node)) return null;
 
-      const map = this.getSpeechMap(container);
+      const map = this.getSpeechMap(container, state.clipId);
       if (map.totalWeight <= 0) return null;
 
       const entry = map.entries.find((e) => e.node === caret.node);
@@ -833,7 +873,8 @@
       window.addEventListener('mousedown', (event) => {
         if (event.button !== 0 || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         if (this.isEditableEventTarget(event)) return;
-        const target = this.resolveTargetAtPoint(event.clientX, event.clientY);
+        const rawTarget = (typeof event.composedPath === 'function' ? event.composedPath()[0] : null) || event.target;
+        const target = this.resolveTargetAtPoint(event.clientX, event.clientY, rawTarget);
         if (!target || !target.canJump) return;
         event.preventDefault();
         event.stopPropagation();
@@ -842,7 +883,8 @@
       window.addEventListener('click', (event) => {
         if (event.button !== 0 || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         if (this.isEditableEventTarget(event)) return;
-        const target = this.resolveTargetAtPoint(event.clientX, event.clientY);
+        const rawTarget = (typeof event.composedPath === 'function' ? event.composedPath()[0] : null) || event.target;
+        const target = this.resolveTargetAtPoint(event.clientX, event.clientY, rawTarget);
         if (!target || !target.canJump) return;
         event.preventDefault();
         event.stopPropagation();

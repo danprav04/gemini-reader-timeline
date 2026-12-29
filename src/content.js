@@ -268,7 +268,7 @@
     ? new TextSeeker({
       getState: () => lastState,
       getActiveResponseEl: () => (responseButton ? responseButton.getActiveResponseEl() : null),
-      onSeek: (time) => postToHook({ type: 'SEEK', time, play: true }),
+      onSeek: (time) => postToHook({ type: 'SEEK', time, play: true, clipId: lastState.clipId }),
       isEditableEventTarget,
     })
     : null;

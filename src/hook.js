@@ -1089,7 +1089,7 @@
     if (src && src.startsWith('data:') && src.length < TINY_UNLOCK_DATA_URL_BYTES * 2 && activeClip) {
       const quickBlob = dataUrlToBlob(src);
       if (quickBlob && quickBlob.size < TINY_UNLOCK_DATA_URL_BYTES) {
-        return;
+        return false;
       }
     }
 
@@ -1111,7 +1111,7 @@
       snapshotFromMedia(activeClip, audio);
       syncTick();
       emitState('resume-live');
-      return;
+      return true;
     }
 
     // Pause and dispose previous clip state cleanly.
@@ -1213,6 +1213,7 @@
     if (clip.fallbackBlob) {
       analyzeClipPauses(clip);
     }
+    return true;
   }
 
   function handleCommand(cmd) {
@@ -1358,6 +1359,9 @@
     }
 
     if (action === 'SEEK') {
+      if (cmd.clipId !== undefined && cmd.clipId !== null && activeClip.id !== cmd.clipId) {
+        return;
+      }
       const target = Number(cmd.time);
       if (!Number.isFinite(target)) return;
       seekTo(target, Boolean(cmd.play));
@@ -1735,8 +1739,9 @@
       if (isAudioElement(this)) {
         const src = getMediaSrc(this);
         if (src || this.srcObject) {
-          captureAudio(this, src);
-          captured = activeClip;
+          if (captureAudio(this, src)) {
+            captured = activeClip;
+          }
         }
       }
     } catch {

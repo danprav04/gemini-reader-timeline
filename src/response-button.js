@@ -7,7 +7,7 @@
   'use strict';
 
   const GRT = (globalThis.__GRT = globalThis.__GRT || {});
-  const { formatTime } = GRT;
+  const { formatTime, getSpokenTextSignature } = GRT;
 
   const RESPONSE_SELECTORS = [
     'model-response',
@@ -17,13 +17,15 @@
 
   // Match explicit Listen / Read Aloud buttons (avoiding broad "stop generating" controls).
   const LISTEN_DIRECT_RE = /\b(listen|read\s*aloud|play\s*audio)\b|האזן|האזנה|הקרא|הקראה/i;
+  const LISTEN_ICON_TOKENS = new Set(['volume_up', 'brand_awareness', 'record_voice_over']);
   const STOP_GENERATING_RE = /\bstop\s*(generating|response|answer|stream)\b|עצור\s*(?:יצירה|תשובה)/i;
   const MORE_MENU_RE = /\b(more|show\s*more|more\s*options|more\s*actions)\b|אפשרויות\s*נוספות|עוד/i;
 
   const AUTO_GEN_STABLE_MS = 1800;
   const AUTO_GEN_MIN_TEXT_LEN = 12;
   const MENU_WAIT_MS = 1200;
-  const PENDING_AUDIO_TIMEOUT_MS = 90_000;
+  const MENU_TRACK_TIMEOUT_MS = 15_000;
+  const PENDING_AUDIO_TIMEOUT_MS = 30_000;
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   function createSvg(nodes, attrs) {
@@ -117,12 +119,60 @@
     return false;
   }
 
+  function countResponsesIn(el) {
+    if (!el || typeof el.querySelectorAll !== 'function') return 0;
+    let maxCount = 0;
+    for (const sel of RESPONSE_SELECTORS) {
+      try {
+        const list = el.querySelectorAll(sel);
+        if (list && list.length > maxCount) maxCount = list.length;
+      } catch {
+        // Ignore invalid selector errors.
+      }
+    }
+    return maxCount;
+  }
+
+  function isButtonOwnedByResponse(btn, respEl) {
+    if (!btn) return false;
+    if (typeof btn.closest === 'function') {
+      try {
+        if (btn.closest('user-query')) return false;
+      } catch {
+        // ignore
+      }
+    }
+    const owner = findClosestResponse(btn);
+    return !owner || owner === respEl;
+  }
+
+  function getActionScopes(respEl, includeMessageActions) {
+    const scopes = [];
+    if (!respEl) return scopes;
+    if (includeMessageActions) {
+      try {
+        const actions = respEl.querySelector && respEl.querySelector('message-actions');
+        if (actions && isButtonOwnedByResponse(actions, respEl)) {
+          scopes.push(actions);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    scopes.push(respEl);
+    const parent = respEl.parentElement;
+    if (parent && parent !== document.body && parent !== document.documentElement) {
+      // Only widen to the turn wrapper if it contains NO sibling responses.
+      if (countResponsesIn(parent) <= 1) {
+        scopes.push(parent);
+      }
+    }
+    return scopes;
+  }
+
   function findDirectListenButton(respEl) {
     if (!respEl) return null;
-    const scopes = [respEl];
-    if (respEl.parentElement && respEl.parentElement !== document.body) {
-      scopes.push(respEl.parentElement);
-    }
+    const scopes = getActionScopes(respEl, true);
     for (const scope of scopes) {
       let buttons;
       try {
@@ -131,9 +181,11 @@
         continue;
       }
       for (const btn of buttons) {
+        if (!isButtonOwnedByResponse(btn, respEl) || btn.disabled) continue;
         const lbl = getButtonLabel(btn);
         if (STOP_GENERATING_RE.test(lbl)) continue;
-        if (LISTEN_DIRECT_RE.test(lbl) && !btn.disabled) {
+        const icon = getIconToken(btn);
+        if (LISTEN_DIRECT_RE.test(lbl) || LISTEN_ICON_TOKENS.has(icon)) {
           return btn;
         }
       }
@@ -180,18 +232,7 @@
 
   function findMoreMenuButton(respEl) {
     if (!respEl) return null;
-    // Check response message-actions first so we never hit a nested button elsewhere.
-    const actionScopes = [];
-    try {
-      const actions = respEl.querySelector && respEl.querySelector('message-actions');
-      if (actions) actionScopes.push(actions);
-    } catch {
-      // ignore
-    }
-    actionScopes.push(respEl);
-    if (respEl.parentElement && respEl.parentElement !== document.body) {
-      actionScopes.push(respEl.parentElement);
-    }
+    const actionScopes = getActionScopes(respEl, true);
     for (const scope of actionScopes) {
       let buttons;
       try {
@@ -202,6 +243,7 @@
       // Prefer buttons near the footer/bottom of the response.
       for (let i = buttons.length - 1; i >= 0; i--) {
         const btn = buttons[i];
+        if (!isButtonOwnedByResponse(btn, respEl)) continue;
         if (isMoreMenuButton(btn)) {
           return btn;
         }
@@ -240,8 +282,9 @@
       const rect = item.getBoundingClientRect();
       if (rect.width < 24 || rect.height < 16) continue;
       const lbl = getButtonLabel(item);
+      if (STOP_GENERATING_RE.test(lbl)) continue;
       const icon = getIconToken(item);
-      if (LISTEN_DIRECT_RE.test(lbl) || icon === 'volume_up' || icon === 'brand_awareness') {
+      if (LISTEN_DIRECT_RE.test(lbl) || LISTEN_ICON_TOKENS.has(icon)) {
         return item;
       }
     }
@@ -260,9 +303,17 @@
     }
   }
 
-  async function triggerNativeListen(respEl, allowMenuOpen) {
+  async function triggerNativeListen(respEl, allowMenuOpen, hooks) {
+    const isStillValid = hooks && typeof hooks.isStillValid === 'function' ? hooks.isStillValid : () => true;
+    const onBeforeMoreClick = hooks && typeof hooks.onBeforeMoreClick === 'function' ? hooks.onBeforeMoreClick : null;
+    const onBeforeTrigger = hooks && typeof hooks.onBeforeTrigger === 'function' ? hooks.onBeforeTrigger : null;
+    const onMenuDismissed = hooks && typeof hooks.onMenuDismissed === 'function' ? hooks.onMenuDismissed : null;
+
+    if (!isStillValid()) return false;
     const direct = findDirectListenButton(respEl);
     if (direct) {
+      if (!isStillValid()) return false;
+      if (onBeforeTrigger) onBeforeTrigger();
       direct.click();
       return true;
     }
@@ -271,19 +322,32 @@
     if (hasVisibleOpenMenu()) return false;
 
     const moreBtn = findMoreMenuButton(respEl);
-    if (!moreBtn) return false;
+    if (!moreBtn || !isStillValid()) return false;
 
+    if (onBeforeMoreClick) onBeforeMoreClick();
     moreBtn.click();
     const deadline = Date.now() + MENU_WAIT_MS;
     while (Date.now() < deadline) {
       await sleep(45);
+      if (!isStillValid()) {
+        dismissOpenMenu();
+        if (onMenuDismissed) onMenuDismissed();
+        return false;
+      }
       const item = findListenItemInOpenMenu();
       if (item) {
+        if (!isStillValid()) {
+          dismissOpenMenu();
+          if (onMenuDismissed) onMenuDismissed();
+          return false;
+        }
+        if (onBeforeTrigger) onBeforeTrigger();
         item.click();
         return true;
       }
     }
     dismissOpenMenu();
+    if (onMenuDismissed) onMenuDismissed();
     return false;
   }
 
@@ -304,8 +368,10 @@
       this.boundResponseEl = null;
       this.hoveredResponseEl = null;
       this.activeAudioResponseEl = null;
+      this.activeAudioTextSig = '';
       this.activeClipId = null;
       this.pendingAudioResponseEl = null;
+      this.pendingAudioTextSig = '';
       this.pendingAudioAtMs = 0;
       this.lastMenuResponseEl = null;
       this.lastMenuAtMs = 0;
@@ -358,27 +424,54 @@
       window.addEventListener('scroll', () => this.schedulePositionUpdate(), { passive: true, capture: true });
       window.addEventListener('resize', () => this.schedulePositionUpdate(), { passive: true });
 
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          this.clearLastMenu();
+        }
+      }, true);
+
       // Track manual Listen button & more-menu clicks so active audio stays mapped to its exact response.
       window.addEventListener('click', (e) => {
-        const raw = e.target;
+        const rawPath = typeof e.composedPath === 'function' ? e.composedPath() : null;
+        const raw = (rawPath && rawPath.length > 0 ? rawPath[0] : null) || e.target;
         const target = raw && raw.nodeType === 1 ? raw : (raw && raw.parentElement ? raw.parentElement : null);
-        if (!target || typeof target.closest !== 'function') return;
+        if (!target || typeof target.closest !== 'function') {
+          this.clearLastMenu();
+          return;
+        }
+        const inOverlayMenu = Boolean(target.closest('.cdk-overlay-pane, .mat-mdc-menu-panel'));
         const btn = target.closest('button, [role="button"], [role="menuitem"]');
-        if (!btn) return;
+        if (!btn) {
+          if (!inOverlayMenu) this.clearLastMenu();
+          return;
+        }
         const directResp = findClosestResponse(btn);
 
         if (directResp && isMoreMenuButton(btn)) {
-          this.lastMenuResponseEl = directResp;
-          this.lastMenuAtMs = Date.now();
+          this.setLastMenuResponse(directResp);
           return;
         }
 
         const lbl = getButtonLabel(btn);
-        const isDirectListen = LISTEN_DIRECT_RE.test(lbl) && !STOP_GENERATING_RE.test(lbl);
-        const overlayMenu = !directResp && btn.closest('.cdk-overlay-pane, .mat-mdc-menu-panel');
-        const icon = overlayMenu ? getIconToken(btn) : '';
-        const isMenuListen = Boolean(overlayMenu && (isDirectListen || icon === 'volume_up' || icon === 'brand_awareness'));
-        if (!isDirectListen && !isMenuListen) return;
+        const isNotStop = !STOP_GENERATING_RE.test(lbl);
+        const icon = getIconToken(btn);
+        const inUserQuery = Boolean(target.closest('user-query'));
+        const isDirectListen = Boolean(
+          directResp &&
+          !inUserQuery &&
+          isNotStop &&
+          (LISTEN_DIRECT_RE.test(lbl) || LISTEN_ICON_TOKENS.has(icon)),
+        );
+        const overlayMenu = !directResp && inOverlayMenu;
+        const isMenuListen = Boolean(
+          overlayMenu &&
+          isNotStop &&
+          (LISTEN_DIRECT_RE.test(lbl) || LISTEN_ICON_TOKENS.has(icon)),
+        );
+        if (!isDirectListen && !isMenuListen) {
+          if (!inOverlayMenu) this.clearLastMenu();
+          return;
+        }
 
         let resp = directResp;
         if (
@@ -386,9 +479,12 @@
           overlayMenu &&
           this.lastMenuResponseEl &&
           this.lastMenuResponseEl.isConnected &&
-          Date.now() - this.lastMenuAtMs < PENDING_AUDIO_TIMEOUT_MS
+          Date.now() - this.lastMenuAtMs < MENU_TRACK_TIMEOUT_MS
         ) {
           resp = this.lastMenuResponseEl;
+        }
+        if (overlayMenu) {
+          this.clearLastMenu();
         }
         if (resp) {
           this.setPendingAudioResponse(resp);
@@ -590,17 +686,39 @@
       }, 2200);
     }
 
+    getCurrentUrl() {
+      return typeof location !== 'undefined' ? location.href : '';
+    }
+
+    setLastMenuResponse(respEl) {
+      if (!respEl) return;
+      this.lastMenuResponseEl = respEl;
+      this.lastMenuAtMs = Date.now();
+    }
+
+    clearLastMenu() {
+      this.lastMenuResponseEl = null;
+      this.lastMenuAtMs = 0;
+    }
+
     setPendingAudioResponse(respEl) {
       if (!respEl) return;
       this.pendingAudioResponseEl = respEl;
+      this.pendingAudioTextSig = getSpokenTextSignature ? getSpokenTextSignature(respEl) : '';
       this.pendingAudioAtMs = Date.now();
     }
 
     clearPendingIf(respEl) {
       if (this.pendingAudioResponseEl === respEl) {
         this.pendingAudioResponseEl = null;
+        this.pendingAudioTextSig = '';
         this.pendingAudioAtMs = 0;
       }
+    }
+
+    clearActiveAudio() {
+      this.activeAudioResponseEl = null;
+      this.activeAudioTextSig = '';
     }
 
     isNewChatTransition(prevUrl, curUrl) {
@@ -614,13 +732,19 @@
     }
 
     getActiveResponseEl() {
-      const curUrl = typeof location !== 'undefined' ? location.href : '';
+      const curUrl = this.getCurrentUrl();
       if (curUrl && this.lastUrl && curUrl !== this.lastUrl && !this.isNewChatTransition(this.lastUrl, curUrl)) {
         return null;
       }
-      return this.activeAudioResponseEl && this.activeAudioResponseEl.isConnected
-        ? this.activeAudioResponseEl
-        : null;
+      const el = this.activeAudioResponseEl;
+      if (!el || !el.isConnected) return null;
+      if (this.activeAudioTextSig && getSpokenTextSignature) {
+        const currentSig = getSpokenTextSignature(el);
+        if (currentSig !== this.activeAudioTextSig) {
+          return null;
+        }
+      }
+      return el;
     }
 
     async handlePillClick() {
@@ -628,10 +752,11 @@
       if (!targetEl || !targetEl.isConnected) return;
 
       const state = this.getState();
+      const activeResp = this.getActiveResponseEl();
       const isActiveTarget = Boolean(
         state &&
         state.hasClip &&
-        this.activeAudioResponseEl === targetEl,
+        activeResp === targetEl,
       );
 
       // If audio is already generated/generating for this response, open the floating controller immediately!
@@ -641,10 +766,16 @@
       }
 
       // Otherwise trigger Gemini's native Listen button for this response.
-      // Keep activeAudioResponseEl bound to the currently playing clip until the new clipId arrives.
-      this.setPendingAudioResponse(targetEl);
+      // Keep activeAudioResponseEl bound to the currently playing clip until the new clipId arrives,
+      // and only arm pending right before clicking the Listen control (never during menu-open waits).
+      const startUrl = this.getCurrentUrl();
       this.setFeedback('Starting…');
-      const ok = await triggerNativeListen(targetEl, true);
+      const ok = await triggerNativeListen(targetEl, true, {
+        isStillValid: () => targetEl.isConnected && this.getCurrentUrl() === startUrl,
+        onBeforeMoreClick: () => this.setLastMenuResponse(targetEl),
+        onBeforeTrigger: () => this.setPendingAudioResponse(targetEl),
+        onMenuDismissed: () => this.clearLastMenu(),
+      });
       if (!ok) {
         this.clearPendingIf(targetEl);
         this.setFeedback('Listen button not found');
@@ -656,7 +787,10 @@
     onStateUpdate(state) {
       if (!state || !state.hasClip) {
         this.activeClipId = null;
-        this.activeAudioResponseEl = null;
+        this.clearActiveAudio();
+        this.pendingAudioResponseEl = null;
+        this.pendingAudioTextSig = '';
+        this.pendingAudioAtMs = 0;
       } else if (state.clipId !== this.activeClipId) {
         const hasFreshPending = Boolean(
           this.pendingAudioResponseEl &&
@@ -664,8 +798,14 @@
           Date.now() - this.pendingAudioAtMs < PENDING_AUDIO_TIMEOUT_MS,
         );
         this.activeClipId = state.clipId;
-        this.activeAudioResponseEl = hasFreshPending ? this.pendingAudioResponseEl : null;
+        if (hasFreshPending) {
+          this.activeAudioResponseEl = this.pendingAudioResponseEl;
+          this.activeAudioTextSig = this.pendingAudioTextSig;
+        } else {
+          this.clearActiveAudio();
+        }
         this.pendingAudioResponseEl = null;
+        this.pendingAudioTextSig = '';
         this.pendingAudioAtMs = 0;
       }
       this.schedulePositionUpdate();
@@ -697,20 +837,20 @@
         // On SPA conversation switch, re-seed existing responses so history isn't auto-generated.
         this.hoveredResponseEl = null;
         if (!keepConnected) {
-          this.activeAudioResponseEl = null;
+          this.clearActiveAudio();
           this.pendingAudioResponseEl = null;
-          this.lastMenuResponseEl = null;
+          this.pendingAudioTextSig = '';
           this.pendingAudioAtMs = 0;
-          this.lastMenuAtMs = 0;
+          this.clearLastMenu();
         } else {
-          if (this.activeAudioResponseEl && !this.activeAudioResponseEl.isConnected) this.activeAudioResponseEl = null;
+          if (this.activeAudioResponseEl && !this.activeAudioResponseEl.isConnected) this.clearActiveAudio();
           if (this.pendingAudioResponseEl && !this.pendingAudioResponseEl.isConnected) {
             this.pendingAudioResponseEl = null;
+            this.pendingAudioTextSig = '';
             this.pendingAudioAtMs = 0;
           }
           if (this.lastMenuResponseEl && !this.lastMenuResponseEl.isConnected) {
-            this.lastMenuResponseEl = null;
-            this.lastMenuAtMs = 0;
+            this.clearLastMenu();
           }
         }
         this.seedExistingResponses();
@@ -761,11 +901,16 @@
       if (this.autoGenBusy || !respEl || !respEl.isConnected) return;
       this.autoGenBusy = true;
       this.autoTriggeredResponses.add(respEl);
+      const startUrl = this.getCurrentUrl();
       try {
-        this.setPendingAudioResponse(respEl);
         this.onExpectBackground(true);
         const allowMenu = document.visibilityState === 'visible';
-        const ok = await triggerNativeListen(respEl, allowMenu);
+        const ok = await triggerNativeListen(respEl, allowMenu, {
+          isStillValid: () => respEl.isConnected && this.getCurrentUrl() === startUrl,
+          onBeforeMoreClick: () => this.setLastMenuResponse(respEl),
+          onBeforeTrigger: () => this.setPendingAudioResponse(respEl),
+          onMenuDismissed: () => this.clearLastMenu(),
+        });
         if (!ok) {
           this.onExpectBackground(false);
           this.clearPendingIf(respEl);
@@ -811,7 +956,7 @@
 
       this.boundResponseEl = target;
       const state = this.getState();
-      const isThisActive = Boolean(state && state.hasClip && this.activeAudioResponseEl === target);
+      const isThisActive = Boolean(state && state.hasClip && this.getActiveResponseEl() === target);
 
       let mode = 'idle';
       let labelText = 'Listen';
