@@ -2478,4 +2478,102 @@ await test('constants.js never filters Gemini STRUCTURED-CONTENT-CONTAINER with 
   assert.deepEqual(Array.from(getSpokenContainers(resp)), [msgContent], 'must select tight MESSAGE-CONTENT over outer STRUCTURED-CONTENT-CONTAINER');
 });
 
+await test('text-seek.js & constants.js exclude 18k-char DIV.attachment-container.action-card / GEM-BANNER inside .markdown while preserving inline RESPONSE-ELEMENT prose', () => {
+  const styles = new WeakMap();
+  const makeClassList = (str) => {
+    const arr = str ? str.split(/\s+/).filter(Boolean) : [];
+    const set = new Set(arr);
+    return {
+      contains: (c) => set.has(c),
+      [Symbol.iterator]: () => arr[Symbol.iterator](),
+    };
+  };
+  const ctx = {
+    globalThis: {},
+    window: {
+      addEventListener() {},
+      removeEventListener() {},
+      innerWidth: 1280,
+      innerHeight: 800,
+      getComputedStyle: (el) => styles.get(el) || { display: 'block', visibility: 'visible', backgroundColor: 'rgba(0,0,0,0)', borderTopLeftRadius: '0px', borderTopWidth: '0px', cursor: 'text', webkitLineClamp: 'none', textOverflow: 'clip', overflow: 'visible' },
+    },
+    document: { addEventListener() {}, documentElement: null, body: null },
+    NodeFilter: { SHOW_TEXT: 4, FILTER_SKIP: 3, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/text-seek.js'), 'utf8'), ctx);
+
+  const { isNonSpokenSemanticElement } = ctx.globalThis.__GRT;
+  const { buildSpeechMap, mapWeightToTime, isStandaloneCardElement } = ctx.globalThis.__GRT.textSeekMath;
+
+  const md = { nodeType: 1, tagName: 'DIV', classList: makeClassList('markdown markdown-main-panel'), getAttribute: () => null };
+  const p0 = { nodeType: 1, tagName: 'P', parentElement: md, classList: makeClassList(''), getAttribute: () => null };
+  const p1 = { nodeType: 1, tagName: 'P', parentElement: md, classList: makeClassList(''), getAttribute: () => null };
+  const inlineRespEl = { nodeType: 1, tagName: 'RESPONSE-ELEMENT', parentElement: p1, classList: makeClassList(''), getAttribute: () => null };
+  const p2 = { nodeType: 1, tagName: 'P', parentElement: md, classList: makeClassList(''), getAttribute: () => null };
+  const attachCard = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: md,
+    classList: makeClassList('attachment-container action-card md-has-block-component'),
+    getAttribute: () => null,
+  };
+  const cardRespEl = { nodeType: 1, tagName: 'RESPONSE-ELEMENT', parentElement: attachCard, classList: makeClassList(''), getAttribute: () => null };
+  const gemBanner = {
+    nodeType: 1,
+    tagName: 'GEM-BANNER',
+    parentElement: cardRespEl,
+    classList: makeClassList('remy-confirmation-card-v2 lm-enabled'),
+    getAttribute: () => null,
+  };
+
+  assert.equal(isNonSpokenSemanticElement(attachCard), true, 'attachment-container action-card must be skipped');
+  assert.equal(isNonSpokenSemanticElement(gemBanner), true, 'GEM-BANNER must be skipped');
+  assert.equal(isNonSpokenSemanticElement(inlineRespEl), false, 'inline RESPONSE-ELEMENT inside prose <p> must be kept');
+
+  const t0 = { nodeType: 3, nodeValue: 'עודכן — הוספתי את זה לסקיל וגם לזיכרון.', parentElement: p0 };
+  const t1 = { nodeType: 3, nodeValue: 'לוח 01 של שלב 05:', parentElement: inlineRespEl };
+  const t2 = { nodeType: 3, nodeValue: 'בכרטיס העליון של הלוח אנחנו מתחילים מהתמונה הגיאומטרית.', parentElement: p2 };
+  const hugeSkillText = 'Build a brick-by-brick micro-step mini-course. '.repeat(400); // ~18,800 chars
+  const tCard = { nodeType: 3, nodeValue: hugeSkillText, parentElement: gemBanner };
+
+  const allNodes = [t0, t1, t2, tCard];
+  ctx.document.createTreeWalker = (_root, _what, filter) => {
+    let i = 0;
+    return {
+      nextNode() {
+        while (i < allNodes.length) {
+          const n = allNodes[i++];
+          if (filter.acceptNode(n) === 1) return n;
+        }
+        return null;
+      },
+    };
+  };
+
+  const map = buildSpeechMap(md);
+  assert.deepEqual(Array.from(map.entries.map((e) => e.node)), [t0, t1, t2], 'must exclude 18k-char skill card and keep all spoken paragraphs including inline RESPONSE-ELEMENT');
+  const p2Entry = map.entries.find((e) => e.node === t2);
+  const tAtP2 = mapWeightToTime({ targetWeight: p2Entry.startWeight, totalWeight: map.totalWeight, breaks: map.breaks, pauses: [], duration: 110, snapToOnset: true });
+  // Without excluding the 18k-char card, tAtP2 would collapse to < 1s; with it excluded, it maps near ~45-65s.
+  assert.ok(tAtP2 > 35 && tAtP2 < 85, `Expected realistic mid-clip timestamp for p2, got ${tAtP2}`);
+
+  // Also verify structural clipped-card detection works on an 18k-char clamped card even with obfuscated class names.
+  const clampedChild = { nodeType: 1, tagName: 'DIV', scrollHeight: 4000, clientHeight: 200 };
+  styles.set(clampedChild, { display: 'block', webkitLineClamp: 'none', textOverflow: 'clip', overflow: 'hidden' });
+  const obfHugeCard = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: md,
+    classList: makeClassList('obf-xyz'),
+    getAttribute: () => null,
+    textContent: hugeSkillText,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel.includes('div') ? [clampedChild] : []),
+  };
+  styles.set(obfHugeCard, { display: 'block', visibility: 'visible', backgroundColor: 'rgb(30, 31, 34)', borderTopLeftRadius: '16px', borderTopWidth: '0px', cursor: 'auto' });
+  assert.equal(isStandaloneCardElement(obfHugeCard), true, 'huge clamped card must be excluded even with obfuscated classes');
+});
+
 console.log(`\nAll ${passed} checks passed.`);

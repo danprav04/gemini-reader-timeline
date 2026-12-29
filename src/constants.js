@@ -57,7 +57,8 @@
     'PROCESSING-STATE', 'MAT-PROGRESS-BAR', 'MAT-PROGRESS-SPINNER',
     'SKILL-CARD', 'SKILLS-CARD', 'SKILL-CHIP', 'ATTACHMENT-CARD',
     'ARTIFACT-CARD', 'SOURCE-CARD', 'SOURCES-CAROUSEL', 'CITATION-CARD',
-    'SOURCE-FOOTNOTE', 'GEM-CARD', 'DRIVE-CARD', 'FILE-CARD',
+    'SOURCE-FOOTNOTE', 'GEM-CARD', 'GEM-BANNER', 'REMY-CONFIRMATION-CARD',
+    'REMY-CONFIRMATION-CARD-V2', 'DRIVE-CARD', 'FILE-CARD',
     'MESSAGE-ACTIONS', 'RESPONSE-FOOTER', 'SEARCH-ENTRY-POINT',
   ]);
   const SPOKEN_SKIP_ROLES = new Set([
@@ -82,7 +83,9 @@
     'chain-of-thought',
     'skill-card', 'skills-card', 'skill-chip', 'skill-preview', 'skill-attachment',
     'skill-widget', 'skill-banner', 'skill-footer', 'skills-list',
-    'gem-card', 'attachment-card', 'attachment-chip', 'attachment-preview',
+    'gem-card', 'gem-banner', 'remy-confirmation-card', 'remy-confirmation-card-v2',
+    'attachment-container', 'action-card',
+    'attachment-card', 'attachment-chip', 'attachment-preview',
     'artifact-card', 'artifact-chip', 'artifact-preview',
     'file-card', 'file-chip', 'file-preview', 'file-attachment',
     'drive-card', 'drive-chip', 'drive-preview',

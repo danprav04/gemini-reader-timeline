@@ -271,7 +271,10 @@
     }
     if (!hasCardSurface(el, cs)) return false;
     const textLen = (el.textContent || '').trim().length;
-    if (textLen === 0 || textLen > 1400) return false;
+    if (textLen === 0) return false;
+    // Check clipped/clamped cards before any length cap (e.g. an 18k-char Skill card clamped to 260px with "See more").
+    if (hasClippedTextDescendant(el)) return true;
+    if (textLen > 1400) return false;
     const role = el.getAttribute && String(el.getAttribute('role') || '').toLowerCase();
     const isInteractiveCard = (
       tag === 'A' ||
@@ -281,7 +284,6 @@
       cs.cursor === 'pointer'
     );
     if (isInteractiveCard) return true;
-    if (hasClippedTextDescendant(el)) return true;
     // Non-interactive rounded surface card with an icon/avatar and no <p> prose block.
     if (typeof el.querySelector === 'function') {
       try {
