@@ -2576,4 +2576,456 @@ await test('text-seek.js & constants.js exclude 18k-char DIV.attachment-containe
   assert.equal(isStandaloneCardElement(obfHugeCard), true, 'huge clamped card must be excluded even with obfuscated classes');
 });
 
+await test('hook.js saves read clips in tab cache, restores across block switches with time/duration/pauses, handles ended & MSE, and reports RESTORE_FAILED', async () => {
+  const posted = [];
+  const messageListeners = [];
+  const createdUrls = [];
+  const revokedUrls = [];
+  let urlSeq = 0;
+  const urlDurations = new Map();
+
+  class FakeHTMLMediaElement {
+    constructor(tag) {
+      this.tagName = tag;
+      this.src = '';
+      this.currentSrc = '';
+      this.srcObject = null;
+      this.currentTime = 0;
+      this.duration = NaN;
+      this.paused = true;
+      this.ended = false;
+      this.muted = false;
+      this.playbackRate = 1;
+      this.preservesPitch = true;
+      this.readyState = 0;
+      this.networkState = 1;
+      this.buffered = { length: 0, start: () => 0, end: () => 0 };
+      this.seekable = { length: 0, start: () => 0, end: () => 0 };
+      this._listeners = new Map();
+    }
+    getAttribute(k) { return k === 'src' ? (this.src || null) : null; }
+    removeAttribute(k) { if (k === 'src') { this.src = ''; this.currentSrc = ''; this.readyState = 0; this.networkState = 0; } }
+    addEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      list.push(fn);
+      this._listeners.set(type, list);
+    }
+    removeEventListener(type, fn) {
+      const list = this._listeners.get(type) || [];
+      this._listeners.set(type, list.filter((f) => f !== fn));
+    }
+    dispatch(type) {
+      for (const fn of (this._listeners.get(type) || []).slice()) fn();
+    }
+    load() {
+      if (this.src || this.currentSrc) {
+        this.currentSrc = this.src || this.currentSrc;
+        this.readyState = 4;
+        const d = urlDurations.get(this.currentSrc) || this.duration || 42;
+        this.duration = d;
+        this.buffered = { length: 1, start: () => 0, end: () => d };
+        this.seekable = { length: 1, start: () => 0, end: () => d };
+        this.dispatch('loadedmetadata');
+      }
+    }
+    querySelector() { return null; }
+  }
+
+  const playCalls = [];
+  FakeHTMLMediaElement.prototype.play = function () {
+    playCalls.push(this);
+    this.paused = false;
+    this.dispatch('play');
+    return Promise.resolve();
+  };
+  FakeHTMLMediaElement.prototype.pause = function () {
+    this.paused = true;
+    this.dispatch('pause');
+  };
+
+  class FakeHTMLAudioElement extends FakeHTMLMediaElement {
+    constructor() { super('AUDIO'); }
+  }
+  const blobByUrl = new Map();
+  class FakeURL {
+    static createObjectURL(obj) {
+      const u = `blob:https://gemini.google.com/cache-${++urlSeq}`;
+      createdUrls.push({ url: u, obj });
+      blobByUrl.set(u, obj);
+      if (obj && obj.type === 'audio/webm') urlDurations.set(u, 30);
+      return u;
+    }
+    static revokeObjectURL(url) { revokedUrls.push(url); }
+  }
+  class FakeSourceBuffer {}
+  FakeSourceBuffer.prototype.appendBuffer = function () {};
+  class FakeMediaSource {
+    addSourceBuffer() { return new FakeSourceBuffer(); }
+    endOfStream() {}
+  }
+  class FakeOfflineAudioContext {
+    decodeAudioData() {
+      return Promise.resolve({
+        duration: 42,
+        numberOfChannels: 1,
+        sampleRate: 1000,
+        length: 6000,
+        getChannelData() {
+          const data = new Float32Array(6000);
+          data.fill(0.5);
+          // 1s silence gap at 2.0s..3.0s
+          for (let i = 2000; i < 3000; i++) data[i] = 0;
+          return data;
+        },
+      });
+    }
+  }
+
+  const sandbox = {
+    HTMLMediaElement: FakeHTMLMediaElement,
+    HTMLAudioElement: FakeHTMLAudioElement,
+    Audio: FakeHTMLAudioElement,
+    URL: FakeURL,
+    Blob,
+    MediaSource: FakeMediaSource,
+    SourceBuffer: FakeSourceBuffer,
+    OfflineAudioContext: FakeOfflineAudioContext,
+    ArrayBuffer,
+    Uint8Array,
+    Float32Array,
+    atob,
+    fetch: async () => ({ ok: false }),
+    setTimeout: (fn, ms, ...args) => {
+      const handle = setTimeout(fn, ms, ...args);
+      if (ms >= 1000 && typeof handle.unref === 'function') handle.unref();
+      return handle;
+    },
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    console,
+    document: {
+      body: { appendChild() {} },
+      documentElement: { appendChild() {} },
+      createElement: () => ({ style: {}, click() {}, remove() {} }),
+    },
+    window: {
+      location: { origin: 'https://gemini.google.com', href: 'https://gemini.google.com/app/chat-1' },
+      postMessage(msg) { posted.push(msg); },
+      addEventListener(type, fn) {
+        if (type === 'message') messageListeners.push(fn);
+      },
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/hook.js'), 'utf8'), sandbox);
+
+  const sendCmd = (cmd) => {
+    const evt = {
+      source: sandbox.window,
+      origin: 'https://gemini.google.com',
+      data: Object.assign({ channel: 'gemini-reader-timeline:v1', source: 'ui' }, cmd),
+    };
+    for (const fn of messageListeners) fn(evt);
+  };
+  const lastState = () => [...posted].reverse().find((m) => m.type === 'STATE');
+  const lastPauses = () => [...posted].reverse().find((m) => m.type === 'PAUSES');
+
+  sendCmd({ type: 'PING', playbackRate: 1.25, startPaused: false });
+
+  // 1. Play Clip A (blob URL) to 18.5s, let pause analysis finish.
+  const blobA = new Blob([new Uint8Array([0x49, 0x44, 0x33, 1, 2, 3, 4])], { type: 'audio/mpeg' });
+  const urlA = sandbox.URL.createObjectURL(blobA);
+  const audioA = new FakeHTMLAudioElement();
+  audioA.src = urlA;
+  audioA.currentSrc = urlA;
+  audioA.duration = 42;
+  audioA.readyState = 4;
+  await audioA.play();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(lastState().audioCached, true, 'Clip A must be marked audioCached');
+  const clipAId = lastState().clipId;
+  assert.ok(lastPauses() && lastPauses().clipId === clipAId && lastPauses().pauses.length > 0, 'Clip A pauses decoded');
+  const savedPauseCount = lastPauses().pauses.length;
+  audioA.currentTime = 18.5;
+  audioA.dispatch('timeupdate');
+
+  // 2. Switch to Clip B (completed MSE stream) and let it end.
+  const msB = new FakeMediaSource();
+  const urlB = sandbox.URL.createObjectURL(msB);
+  const sbB = msB.addSourceBuffer('audio/webm; codecs=opus');
+  sbB.appendBuffer(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 1, 2]).buffer);
+  const audioB = new FakeHTMLAudioElement();
+  audioB.src = urlB;
+  audioB.currentSrc = urlB;
+  audioB.duration = 30;
+  audioB.readyState = 4;
+  await audioB.play();
+  const clipBId = lastState().clipId;
+  assert.notEqual(clipBId, clipAId);
+  assert.equal(lastState().audioCached, false, 'incomplete MSE clip must not be cached yet');
+  msB.endOfStream();
+  await Promise.resolve();
+  assert.equal(lastState().audioCached, true, 'completed MSE clip must be cached');
+  audioB.currentTime = 30;
+  audioB.ended = true;
+  audioB.dispatch('ended');
+
+  // Also test incomplete MSE clip is NOT cached when switching away.
+  const msC = new FakeMediaSource();
+  const urlC = sandbox.URL.createObjectURL(msC);
+  const sbC = msC.addSourceBuffer('audio/webm; codecs=opus');
+  sbC.appendBuffer(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 9]).buffer);
+  const audioC = new FakeHTMLAudioElement();
+  audioC.src = urlC;
+  audioC.currentSrc = urlC;
+  await audioC.play();
+  const clipCId = lastState().clipId;
+  assert.equal(lastState().audioCached, false);
+
+  // Revoke original URLs like Gemini does after cleanup.
+  sandbox.URL.revokeObjectURL(urlA);
+  sandbox.URL.revokeObjectURL(urlB);
+
+  // 3. Restore Clip A (paused) -> instant load at 18.5s with duration 42, Saved mode, cached pauses re-posted without re-decode.
+  posted.length = 0;
+  const playCallsBefore = playCalls.length;
+  sendCmd({ type: 'RESTORE_CLIP', clipId: clipAId, show: true, play: false });
+  assert.equal(lastState().clipId, clipAId);
+  assert.equal(lastState().dismissed, false);
+  assert.equal(lastState().paused, true);
+  assert.equal(lastState().liveDead, true);
+  assert.equal(lastState().isFallback, true);
+  assert.equal(lastState().canResume, true);
+  assert.equal(lastState().canDownload, true);
+  assert.equal(lastState().audioCached, true);
+  assert.equal(lastState().duration, 42);
+  assert.equal(lastState().currentTime, 18.5);
+  assert.equal(playCalls.length, playCallsBefore, 'paused restore must not call play()');
+  assert.equal(lastPauses().clipId, clipAId);
+  assert.equal(lastPauses().pauses.length, savedPauseCount, 'must re-post cached pauses immediately');
+
+  // 4. Restore Clip B (ended MSE clip) with play:true -> restarts cleanly at 0:00 and plays immediately.
+  sendCmd({ type: 'RESTORE_CLIP', clipId: clipBId, show: true, play: true });
+  assert.equal(lastState().clipId, clipBId);
+  assert.equal(lastState().paused, false);
+  assert.equal(lastState().ended, false);
+  assert.equal(lastState().currentTime, 0, 'ended clip must restart from 0:00');
+  assert.equal(lastState().duration, 30);
+  assert.equal(lastState().audioCached, true);
+
+  // 5. Restoring incomplete MSE Clip C or unknown clipId emits RESTORE_FAILED.
+  sendCmd({ type: 'RESTORE_CLIP', clipId: clipCId, show: true, play: false });
+  const failedC = [...posted].reverse().find((m) => m.type === 'RESTORE_FAILED' && m.clipId === clipCId);
+  assert.ok(failedC, 'incomplete MSE clip must report RESTORE_FAILED');
+
+  sendCmd({ type: 'RESTORE_CLIP', clipId: 9999, show: true, play: false });
+  const failedMissing = [...posted].reverse().find((m) => m.type === 'RESTORE_FAILED' && m.clipId === 9999);
+  assert.ok(failedMissing, 'unknown clipId must report RESTORE_FAILED');
+});
+
+await test('response-button.js caches generated blocks per chat, restores instantly via pill & native Listen, survives chat round-trip, and handles eviction/failure', async () => {
+  const listeners = new Map();
+  let currentHref = 'https://gemini.google.com/app';
+  let state = { hasClip: false };
+  const restored = [];
+  let nativeClicksA = 0;
+
+  const makeBtn = (label, resp, onClick) => ({
+    nodeType: 1,
+    disabled: false,
+    getAttribute: (k) => (k === 'aria-label' ? label : ''),
+    textContent: '',
+    querySelector: () => null,
+    click() { if (onClick) onClick(); },
+    closest(sel) {
+      if (sel.includes('button')) return this;
+      if (sel === 'model-response') return resp;
+      return null;
+    },
+  });
+
+  const makeResp = (text) => ({
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    isConnected: true,
+    parentElement: null,
+    contains: () => false,
+    textContent: text,
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    getBoundingClientRect: () => ({ top: 100, bottom: 300, right: 900, width: 700, height: 200 }),
+  });
+
+  const respA = makeResp('First cached reply with plenty of text to test exact restoration.');
+  const respB = makeResp('Second reply that becomes active after the first block was read.');
+  const respEmpty = makeResp('');
+  const listenBtnA = makeBtn('Listen', respA, () => { nativeClicksA += 1; });
+  const listenBtnB = makeBtn('Listen', respB);
+  const stopBtnA = makeBtn('Stop listening', respA);
+
+  respA.querySelectorAll = (sel) => (sel.includes('button') ? [listenBtnA] : []);
+  respB.querySelectorAll = (sel) => (sel.includes('button') ? [listenBtnB] : []);
+  let currentResponses = [respA, respB];
+
+  const fakePill = {
+    className: '',
+    dataset: {},
+    style: {},
+    offsetWidth: 110,
+    setAttribute() {},
+    classList: {
+      add(c) { fakePill.className = `${fakePill.className} ${c}`.trim(); },
+    },
+  };
+  const fakeLabel = { textContent: '' };
+  const fakeIconWrap = { replaceChildren() {} };
+
+  const ctx = {
+    globalThis: {},
+    URL,
+    window: {
+      addEventListener(type, fn) {
+        const list = listeners.get(type) || [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      innerWidth: 1280,
+      innerHeight: 800,
+    },
+    document: {
+      visibilityState: 'visible',
+      addEventListener() {},
+      dispatchEvent() {},
+      createElementNS: () => ({ setAttribute() {}, appendChild() {} }),
+      querySelectorAll: (sel) => (sel === 'model-response' ? currentResponses : []),
+      documentElement: null,
+      body: null,
+    },
+    location: { get href() { return currentHref; } },
+    KeyboardEvent: class {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/response-button.js'), 'utf8'), ctx);
+
+  let startPaused = true;
+  const ctrl = new ctx.globalThis.__GRT.ResponseButtonController({
+    getState: () => state,
+    getPrefs: () => ({ autoGenerate: false, startPaused }),
+    onExpectBackground() {},
+    onShowPlayer() {},
+    onRestoreClip: (clipId, opts) => restored.push({ clipId, opts }),
+  });
+  ctrl.schedulePositionUpdate = () => {};
+  ctrl.ensureMounted = () => true;
+  ctrl.pill = fakePill;
+  ctrl.label = fakeLabel;
+  ctrl.iconWrap = fakeIconWrap;
+
+  const fireClick = (target) => {
+    let prevented = false;
+    let stopped = false;
+    const evt = {
+      target,
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; },
+      stopImmediatePropagation() { stopped = true; },
+    };
+    for (const fn of listeners.get('click') || []) fn(evt);
+    return { prevented, stopped };
+  };
+
+  // 1. Generate & cache respA on /app, then transition to /app/chat-1 (must migrate cache key).
+  fireClick(listenBtnA);
+  state = { hasClip: true, clipId: 1, generating: false, paused: true, ended: false, durationIsFinite: true, duration: 75, audioCached: true };
+  ctrl.onStateUpdate(state);
+  currentHref = 'https://gemini.google.com/app/chat-1';
+  ctrl.tick();
+
+  // 2. Switch to respB (clipId 2). respA pill must stay green "Open player · 1:15".
+  fireClick(listenBtnB);
+  state = { hasClip: true, clipId: 2, generating: false, paused: false, ended: false, durationIsFinite: true, duration: 20, audioCached: true };
+  ctrl.onStateUpdate(state);
+  ctrl.hoveredResponseEl = respA;
+  ctrl.renderButton();
+  assert.equal(fakeLabel.textContent, 'Open player · 1:15');
+  assert.ok(fakePill.className.includes('is-ready'));
+  assert.equal(ctrl.getCachedEntry(respEmpty), null, 'empty text block must never match cache');
+
+  // 3. Click floating pill on cached respA -> restores clipId 1 immediately without clicking native Listen.
+  await ctrl.handlePillClick();
+  assert.equal(restored.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(restored[0])), { clipId: 1, opts: { show: true, play: false } });
+  assert.equal(nativeClicksA, 0, 'must not trigger native Listen regeneration on cached block');
+  // While RESTORE_CLIP is in flight, pill must not flash amber "Generating…".
+  ctrl.renderButton();
+  assert.equal(fakeLabel.textContent, 'Open player · 1:15');
+  // Stale tick for clipId 2 must not drop pendingRestore.
+  ctrl.onStateUpdate(state);
+  state = { hasClip: true, clipId: 1, generating: false, paused: true, ended: false, durationIsFinite: true, duration: 75, liveDead: true, isFallback: true, audioCached: true };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), respA);
+
+  // 4. Switch back to cached respB (intercepted with startPaused=true), then click native Listen button on respA (startPaused=false).
+  const resB = fireClick(listenBtnB);
+  assert.equal(resB.prevented, true, 'cached respB native Listen must also restore from cache');
+  assert.deepEqual(JSON.parse(JSON.stringify(restored[1])), { clipId: 2, opts: { show: true, play: false } });
+  state = { hasClip: true, clipId: 2, generating: false, paused: false, ended: false, durationIsFinite: true, duration: 20, audioCached: true };
+  ctrl.onStateUpdate(state);
+  startPaused = false;
+  const interceptRes = fireClick(listenBtnA);
+  assert.equal(interceptRes.prevented, true);
+  assert.equal(interceptRes.stopped, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(restored[2])), { clipId: 1, opts: { show: true, play: true } });
+  // Must NOT intercept Stop/Pause buttons.
+  const stopRes = fireClick(stopBtnA);
+  assert.equal(stopRes.prevented, false);
+
+  // 5. Complete pending restore for clipId 1, then switch to /app/chat-2 and back to /app/chat-1 with a brand-new DOM node (same clipId 1!).
+  state = { hasClip: true, clipId: 1, generating: false, paused: false, ended: false, durationIsFinite: true, duration: 75, liveDead: true, audioCached: true };
+  ctrl.onStateUpdate(state);
+  currentHref = 'https://gemini.google.com/app/chat-2';
+  ctrl.tick();
+  assert.equal(ctrl.getActiveResponseEl(), null);
+  const respA2 = makeResp(respA.textContent);
+  respA2.querySelectorAll = (sel) => (sel.includes('button') ? [makeBtn('Listen', respA2, () => { nativeClicksA += 1; })] : []);
+  currentHref = 'https://gemini.google.com/app/chat-1';
+  currentResponses = [respA2];
+  ctrl.tick();
+  ctrl.hoveredResponseEl = respA2;
+  ctrl.renderButton();
+  assert.equal(fakeLabel.textContent, 'Open player · 1:15', 'cache must survive SPA chat switch & back');
+  await ctrl.handlePillClick();
+  assert.equal(restored.length, 4);
+  // Same clipId 1 returning from hook.js must STILL bind respA2!
+  state = { hasClip: true, clipId: 1, generating: false, paused: true, ended: false, durationIsFinite: true, duration: 75, liveDead: true, audioCached: true };
+  ctrl.onStateUpdate(state);
+  assert.equal(ctrl.getActiveResponseEl(), respA2);
+
+  // 6. RESTORE_FAILED removes stale cache entry and falls back to native Listen once.
+  const respA3 = makeResp(respA.textContent);
+  const fallbackListenBtn = makeBtn('Listen', respA3, () => { nativeClicksA += 1; });
+  respA3.querySelectorAll = (sel) => (sel.includes('button') ? [fallbackListenBtn] : []);
+  currentResponses = [respA3];
+  ctrl.clearActiveAudio();
+  ctrl.hoveredResponseEl = respA3;
+  ctrl.renderButton();
+  await ctrl.handlePillClick();
+  ctrl.onRestoreFailed(1);
+  await Promise.resolve();
+  assert.equal(nativeClicksA, 1, 'RESTORE_FAILED must fall back to native Listen');
+  assert.equal(ctrl.getCachedEntry(respA3), null, 'failed clipId must be removed from cache');
+
+  // 7. CACHE_EVICTED clears both cachedEntries and cachedByEl.
+  state = { hasClip: true, clipId: 2, generating: false, paused: true, ended: false, durationIsFinite: true, duration: 20, audioCached: true };
+  ctrl.onStateUpdate({ hasClip: true, clipId: 2, generating: false, paused: true, ended: false, durationIsFinite: true, duration: 20, audioCached: true });
+  ctrl.removeCachedClipIds([2]);
+  assert.equal(ctrl.getCachedEntry(respB), null);
+});
+
 console.log(`\nAll ${passed} checks passed.`);

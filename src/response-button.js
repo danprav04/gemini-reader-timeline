@@ -360,6 +360,7 @@
       this.getPrefs = options.getPrefs;
       this.onExpectBackground = options.onExpectBackground;
       this.onShowPlayer = options.onShowPlayer;
+      this.onRestoreClip = typeof options.onRestoreClip === 'function' ? options.onRestoreClip : null;
 
       this.host = null;
       this.shadow = null;
@@ -378,6 +379,9 @@
       this.pendingAudioResponseEl = null;
       this.pendingAudioTextSig = '';
       this.pendingAudioAtMs = 0;
+      this.pendingRestore = null;
+      this.cachedEntries = [];
+      this.cachedByEl = new WeakMap();
       this.lastMenuResponseEl = null;
       this.lastMenuAtMs = 0;
 
@@ -492,6 +496,27 @@
           this.clearLastMenu();
         }
         if (resp) {
+          const state = this.getState();
+          const activeResp = this.getActiveResponseEl();
+          const isStopOrPause = /\b(stop|pause)\b|עצור|השהה/i.test(lbl);
+          const cached = this.getCachedEntry(resp);
+          const shouldRestoreFromCache = Boolean(
+            cached &&
+            this.onRestoreClip &&
+            !isStopOrPause &&
+            (resp !== activeResp || (state && state.liveDead && state.paused)),
+          );
+          if (shouldRestoreFromCache) {
+            const prefs = this.getPrefs ? this.getPrefs() : null;
+            const autoPlay = !(prefs && prefs.startPaused);
+            if (overlayMenu) dismissOpenMenu();
+            if (typeof e.preventDefault === 'function') e.preventDefault();
+            if (typeof e.stopPropagation === 'function') e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+            this.restoreCachedEntry(resp, cached, { show: true, play: autoPlay });
+            return;
+          }
+          this.pendingRestore = null;
           this.setPendingAudioResponse(resp);
           this.schedulePositionUpdate();
         }
@@ -695,6 +720,144 @@
       return typeof location !== 'undefined' ? location.href : '';
     }
 
+    getChatKey(url) {
+      try {
+        const parsed = new URL(url || this.getCurrentUrl());
+        return parsed.pathname.replace(/\/+$/, '') || '/';
+      } catch {
+        return '';
+      }
+    }
+
+    getCachedEntry(respEl) {
+      if (!respEl || !respEl.isConnected || this.cachedEntries.length === 0) return null;
+      const chatKey = this.getChatKey();
+      if (!chatKey) return null;
+      const currentSig = getSpokenTextSignature ? getSpokenTextSignature(respEl) : '';
+      if (!currentSig) return null;
+
+      const byEl = this.cachedByEl.get(respEl);
+      if (
+        byEl &&
+        byEl.textSig &&
+        byEl.chatKey === chatKey &&
+        this.cachedEntries.includes(byEl) &&
+        (isSameSpokenText ? isSameSpokenText(byEl.textSig, currentSig) : byEl.textSig === currentSig)
+      ) {
+        return byEl;
+      }
+
+      for (let i = this.cachedEntries.length - 1; i >= 0; i--) {
+        const entry = this.cachedEntries[i];
+        if (entry.chatKey === chatKey && entry.textSig === currentSig) {
+          this.cachedByEl.set(respEl, entry);
+          return entry;
+        }
+      }
+      for (let i = this.cachedEntries.length - 1; i >= 0; i--) {
+        const entry = this.cachedEntries[i];
+        if (
+          entry.chatKey === chatKey &&
+          entry.textSig &&
+          (isSameSpokenText ? isSameSpokenText(entry.textSig, currentSig) : false)
+        ) {
+          this.cachedByEl.set(respEl, entry);
+          return entry;
+        }
+      }
+      return null;
+    }
+
+    recordCachedFromState(state) {
+      const respEl = this.getActiveResponseEl();
+      if (!respEl) return;
+      const chatKey = this.getChatKey();
+      if (!chatKey) return;
+      const textSig = (getSpokenTextSignature ? getSpokenTextSignature(respEl) : '') || this.activeAudioTextSig;
+      if (!textSig) return;
+      const duration = state.durationIsFinite && Number.isFinite(state.duration) && state.duration > 0
+        ? state.duration
+        : null;
+
+      let entry = this.cachedEntries.find((e) => e.clipId === state.clipId);
+      if (entry) {
+        entry.chatKey = chatKey;
+        entry.textSig = textSig;
+        if (duration !== null) entry.duration = duration;
+        entry.updatedAt = Date.now();
+      } else {
+        this.cachedEntries = this.cachedEntries.filter(
+          (e) => !(e.chatKey === chatKey && e.textSig === textSig),
+        );
+        entry = {
+          clipId: state.clipId,
+          chatKey,
+          textSig,
+          duration,
+          updatedAt: Date.now(),
+        };
+        this.cachedEntries.push(entry);
+      }
+      this.cachedByEl.set(respEl, entry);
+    }
+
+    removeCachedClipIds(clipIds) {
+      if (!Array.isArray(clipIds) || clipIds.length === 0) return;
+      const drop = new Set(clipIds.map((id) => Number(id)));
+      this.cachedEntries = this.cachedEntries.filter((e) => !drop.has(e.clipId));
+      this.schedulePositionUpdate();
+    }
+
+    restoreCachedEntry(respEl, entry, opts) {
+      if (!respEl || !entry || !this.onRestoreClip) return;
+      this.pendingRestore = null;
+      this.clearFeedback();
+      this.setPendingAudioResponse(respEl);
+      this.pendingRestore = {
+        clipId: entry.clipId,
+        respEl,
+        textSig: entry.textSig,
+        play: Boolean(opts && opts.play),
+        url: this.getCurrentUrl(),
+      };
+      this.onRestoreClip(entry.clipId, {
+        show: !opts || opts.show !== false,
+        play: Boolean(opts && opts.play),
+      });
+      this.schedulePositionUpdate();
+    }
+
+    onRestoreFailed(clipId) {
+      const numId = Number(clipId);
+      this.removeCachedClipIds([numId]);
+      const pending = this.pendingRestore;
+      this.pendingRestore = null;
+      if (!pending || pending.clipId !== numId) {
+        this.schedulePositionUpdate();
+        return;
+      }
+      this.clearPendingIf(pending.respEl);
+      const targetEl = pending.respEl;
+      const startUrl = pending.url;
+      if (targetEl && targetEl.isConnected && this.getCurrentUrl() === startUrl) {
+        this.setFeedback('Regenerating…');
+        triggerNativeListen(targetEl, true, {
+          isStillValid: () => targetEl.isConnected && this.getCurrentUrl() === startUrl,
+          onBeforeMoreClick: () => this.setLastMenuResponse(targetEl),
+          onBeforeTrigger: () => this.setPendingAudioResponse(targetEl),
+          onMenuDismissed: () => this.clearLastMenu(),
+        }).then((ok) => {
+          if (!ok) {
+            this.clearPendingIf(targetEl);
+            this.setFeedback('Listen button not found');
+          }
+          this.schedulePositionUpdate();
+        });
+      } else {
+        this.schedulePositionUpdate();
+      }
+    }
+
     setLastMenuResponse(respEl) {
       if (!respEl) return;
       this.lastMenuResponseEl = respEl;
@@ -782,9 +945,17 @@
         return;
       }
 
+      // If this block already has cached audio in the current tab, restore it immediately with no generation wait.
+      const cached = this.getCachedEntry(targetEl);
+      if (cached && this.onRestoreClip) {
+        this.restoreCachedEntry(targetEl, cached, { show: true, play: false });
+        return;
+      }
+
       // Otherwise trigger Gemini's native Listen button for this response.
       // Keep activeAudioResponseEl bound to the currently playing clip until the new clipId arrives,
       // and only arm pending right before clicking the Listen control (never during menu-open waits).
+      this.pendingRestore = null;
       const startUrl = this.getCurrentUrl();
       this.setFeedback('Starting…');
       const ok = await triggerNativeListen(targetEl, true, {
@@ -807,6 +978,22 @@
         this.activeClipWasGenerating = false;
         this.activeClipBoundAtMs = 0;
         this.clearActiveAudio();
+        this.pendingAudioResponseEl = null;
+        this.pendingAudioTextSig = '';
+        this.pendingAudioAtMs = 0;
+        this.pendingRestore = null;
+      } else if (this.pendingRestore && this.pendingRestore.clipId === state.clipId) {
+        const restored = this.pendingRestore;
+        this.pendingRestore = null;
+        this.activeClipId = state.clipId;
+        this.activeClipBoundAtMs = Date.now();
+        this.activeClipWasGenerating = Boolean(state.generating);
+        if (restored.respEl && restored.respEl.isConnected) {
+          this.activeAudioResponseEl = restored.respEl;
+          this.activeAudioTextSig = restored.textSig || (getSpokenTextSignature ? getSpokenTextSignature(restored.respEl) : '');
+        } else {
+          this.clearActiveAudio();
+        }
         this.pendingAudioResponseEl = null;
         this.pendingAudioTextSig = '';
         this.pendingAudioAtMs = 0;
@@ -848,6 +1035,9 @@
       } else {
         this.activeClipWasGenerating = Boolean(state.generating);
       }
+      if (state && state.hasClip && state.audioCached) {
+        this.recordCachedFromState(state);
+      }
       this.schedulePositionUpdate();
     }
 
@@ -872,7 +1062,8 @@
     tick() {
       const curUrl = typeof location !== 'undefined' ? location.href : '';
       if (curUrl !== this.lastUrl) {
-        const keepConnected = this.isNewChatTransition(this.lastUrl, curUrl);
+        const prevUrl = this.lastUrl;
+        const keepConnected = this.isNewChatTransition(prevUrl, curUrl);
         this.lastUrl = curUrl;
         // On SPA conversation switch, re-seed existing responses so history isn't auto-generated.
         this.hoveredResponseEl = null;
@@ -883,13 +1074,26 @@
           this.pendingAudioResponseEl = null;
           this.pendingAudioTextSig = '';
           this.pendingAudioAtMs = 0;
+          this.pendingRestore = null;
           this.clearLastMenu();
         } else {
+          const prevKey = this.getChatKey(prevUrl);
+          const nextKey = this.getChatKey(curUrl);
+          if (prevKey && nextKey && prevKey !== nextKey) {
+            for (const entry of this.cachedEntries) {
+              if (entry.chatKey === prevKey) {
+                entry.chatKey = nextKey;
+              }
+            }
+          }
           if (this.activeAudioResponseEl && !this.activeAudioResponseEl.isConnected) this.clearActiveAudio();
           if (this.pendingAudioResponseEl && !this.pendingAudioResponseEl.isConnected) {
             this.pendingAudioResponseEl = null;
             this.pendingAudioTextSig = '';
             this.pendingAudioAtMs = 0;
+          }
+          if (this.pendingRestore && this.pendingRestore.respEl && !this.pendingRestore.respEl.isConnected) {
+            this.pendingRestore = null;
           }
           if (this.lastMenuResponseEl && !this.lastMenuResponseEl.isConnected) {
             this.clearLastMenu();
@@ -929,7 +1133,8 @@
             tracker &&
             tracker.len >= AUTO_GEN_MIN_TEXT_LEN &&
             now - tracker.changedAt >= AUTO_GEN_STABLE_MS &&
-            !isCurrentlyPlayingAloud
+            !isCurrentlyPlayingAloud &&
+            !this.getCachedEntry(latest)
           ) {
             this.startBackgroundAutoGenerate(latest);
           }
@@ -999,8 +1204,10 @@
       this.boundResponseEl = target;
       const state = this.getState();
       const isThisActive = Boolean(state && state.hasClip && this.getActiveResponseEl() === target);
+      const cachedEntry = !isThisActive ? this.getCachedEntry(target) : null;
       const isThisPending = Boolean(
         !isThisActive &&
+        (!this.pendingRestore || this.pendingRestore.respEl !== target) &&
         this.pendingAudioResponseEl === target &&
         target.isConnected &&
         Date.now() - this.pendingAudioAtMs < PENDING_UI_TIMEOUT_MS,
@@ -1036,6 +1243,13 @@
           ? `Open player · ${formatTime(state.duration)}`
           : 'Open player';
         titleText = 'Audio ready — click to open floating controller';
+        iconKind = 'play';
+      } else if (cachedEntry) {
+        mode = 'ready';
+        labelText = Number.isFinite(cachedEntry.duration) && cachedEntry.duration > 0
+          ? `Open player · ${formatTime(cachedEntry.duration)}`
+          : 'Open player';
+        titleText = 'Audio saved for this tab — click to open instantly';
         iconKind = 'play';
       }
 

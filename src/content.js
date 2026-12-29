@@ -269,6 +269,12 @@
       getPrefs: () => prefs,
       onExpectBackground: (enabled) => postToHook({ type: 'EXPECT_BACKGROUND', enabled, timeoutMs: 15000 }),
       onShowPlayer: () => postToHook({ type: 'SHOW' }),
+      onRestoreClip: (clipId, opts) => postToHook({
+        type: 'RESTORE_CLIP',
+        clipId,
+        show: !(opts && opts.show === false),
+        play: Boolean(opts && opts.play),
+      }),
     })
     : null;
 
@@ -354,6 +360,20 @@
     if (data.type === 'PAUSES') {
       if (textSeeker && Array.isArray(data.pauses)) {
         textSeeker.setPauses(data.clipId, data.pauses);
+      }
+      return;
+    }
+
+    if (data.type === 'RESTORE_FAILED') {
+      if (responseButton && typeof responseButton.onRestoreFailed === 'function') {
+        responseButton.onRestoreFailed(data.clipId);
+      }
+      return;
+    }
+
+    if (data.type === 'CACHE_EVICTED') {
+      if (responseButton && Array.isArray(data.clipIds) && typeof responseButton.removeCachedClipIds === 'function') {
+        responseButton.removeCachedClipIds(data.clipIds);
       }
       return;
     }

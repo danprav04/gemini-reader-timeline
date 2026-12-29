@@ -29,6 +29,8 @@
   const MAX_MSE_ENTRIES = 8;
   const MAX_MSE_BYTES = 64 * 1024 * 1024; // 64 MB per MediaSource stream
   const MAX_MSE_CACHE_BYTES = 96 * 1024 * 1024; // 96 MB total across all MSE streams
+  const MAX_SAVED_CLIPS = 100;
+  const MAX_SAVED_CACHE_BYTES = 256 * 1024 * 1024; // 256 MB tab-scoped audio cache cap
   const MAX_PAUSE_ANALYZE_BYTES = 12 * 1024 * 1024; // 12 MB cap for local pause detection
   const TICK_INTERVAL_MS = 180;
   const TINY_UNLOCK_DATA_URL_BYTES = 256;
@@ -58,6 +60,7 @@
   const mseByInstance = new WeakMap(); // MediaSource -> record
   const mseByUrl = new Map(); // blobUrl -> record
   const mseBySourceBuffer = new WeakMap(); // SourceBuffer -> record
+  const savedClips = new Map(); // clipId -> tab-scoped saved audio snapshot (LRU)
 
   let preferredRate = 1;
   let startPausedPref = true;
@@ -311,36 +314,133 @@
     return false;
   }
 
-  function ensureFallbackUrl(clip) {
-    if (!clip || !origCreateObjectURL) return clip ? clip.remoteUrl : null;
+  function getTotalSavedClipBytes() {
+    let total = 0;
+    for (const entry of savedClips.values()) {
+      total += entry.size || 0;
+    }
+    return total;
+  }
 
+  function evictSavedClips() {
+    const pinnedId = activeClip ? activeClip.id : null;
+    const evictedIds = [];
+    while (savedClips.size > MAX_SAVED_CLIPS || getTotalSavedClipBytes() > MAX_SAVED_CACHE_BYTES) {
+      let evictKey = null;
+      for (const key of savedClips.keys()) {
+        if (key !== pinnedId) {
+          evictKey = key;
+          break;
+        }
+      }
+      if (evictKey === null) break;
+      savedClips.delete(evictKey);
+      evictedIds.push(evictKey);
+    }
+    if (evictedIds.length > 0) {
+      postToUi({
+        type: 'CACHE_EVICTED',
+        source: SOURCE_HOOK,
+        channel: CHANNEL,
+        clipIds: evictedIds,
+      });
+    }
+  }
+
+  function ensureFallbackBlob(clip) {
+    if (!clip) return null;
     if (clip.mseRecord && clip.mseRecord.chunks.length > 0 && clip.mseRecord.totalBytes > 0) {
-      if (clip.fallbackBlobDirty || !clip.fallbackBlob || !clip.fallbackUrl) {
+      if (clip.fallbackBlobDirty || !clip.fallbackBlob) {
         const baseMime = stripCodecParams(clip.mseRecord.mimeType) || stripCodecParams(clip.mimeType) || 'audio/mpeg';
         const assembled = new Blob(clip.mseRecord.chunks, { type: baseMime });
-        if (clip.fallbackUrl) {
+        if (clip.fallbackUrl && origRevokeObjectURL) {
           try {
-            if (origRevokeObjectURL) origRevokeObjectURL.call(URL, clip.fallbackUrl);
+            origRevokeObjectURL.call(URL, clip.fallbackUrl);
           } catch {
             // Ignore revoke failures.
           }
+          clip.fallbackUrl = null;
         }
         clip.fallbackBlob = assembled;
         clip.mimeType = baseMime;
-        clip.fallbackUrl = origCreateObjectURL.call(URL, assembled);
         clip.fallbackBlobDirty = false;
       }
-      return clip.fallbackUrl;
+      return clip.fallbackBlob;
     }
+    return clip.fallbackBlob && clip.fallbackBlob.size > 0 ? clip.fallbackBlob : null;
+  }
 
-    if (clip.fallbackBlob && clip.fallbackBlob.size > 0) {
+  function ensureFallbackUrl(clip) {
+    if (!clip || !origCreateObjectURL) return clip ? clip.remoteUrl : null;
+    const blob = ensureFallbackBlob(clip);
+    if (blob && blob.size > 0) {
       if (!clip.fallbackUrl) {
-        clip.fallbackUrl = origCreateObjectURL.call(URL, clip.fallbackBlob);
+        clip.fallbackUrl = origCreateObjectURL.call(URL, blob);
       }
       return clip.fallbackUrl;
     }
-
     return clip.remoteUrl || null;
+  }
+
+  function getCacheableBlob(clip) {
+    if (!clip || clip.isMediaStream) return null;
+    if (clip.mseRecord) {
+      const rec = clip.mseRecord;
+      if (rec.truncated || rec.chunks.length === 0 || rec.totalBytes <= 0) return null;
+      const bufferedAll = (
+        Number.isFinite(clip.lastDuration) &&
+        clip.lastDuration > 0 &&
+        getMaxRangeEnd(clip.lastBuffered || []) >= clip.lastDuration - 0.5
+      );
+      if (!rec.complete && !bufferedAll) return null;
+      return ensureFallbackBlob(clip);
+    }
+    const blob = clip.fallbackBlob;
+    if (!blob || blob.size <= 0) return null;
+    if (clip.liveSrc && clip.liveSrc.startsWith('data:') && blob.size < TINY_UNLOCK_DATA_URL_BYTES) {
+      return null;
+    }
+    return blob;
+  }
+
+  function saveClipSnapshot(clip) {
+    const blob = getCacheableBlob(clip);
+    if (!blob || blob.size > MAX_SAVED_CACHE_BYTES) return false;
+
+    const prev = savedClips.get(clip.id);
+    const duration = Number.isFinite(clip.lastDuration) && clip.lastDuration > 0
+      ? clip.lastDuration
+      : (prev ? prev.duration : null);
+    const mimeType = clip.mimeType || blob.type || (prev ? prev.mimeType : '');
+    const pauses = Array.isArray(clip.pauses) && clip.pauses.length > 0
+      ? clip.pauses
+      : (prev ? prev.pauses : []);
+    const pausesDuration = clip.pausesDuration || (prev ? prev.pausesDuration : null);
+    const pausesAnalyzedBlobSize = clip.pausesAnalyzedBlobSize || (prev ? prev.pausesAnalyzedBlobSize : 0);
+    let lastTime = Number.isFinite(clip.lastTime) && clip.lastTime >= 0
+      ? clip.lastTime
+      : (prev ? prev.lastTime : 0);
+    if (Number.isFinite(duration) && duration > 0) {
+      lastTime = Math.min(lastTime, duration);
+    }
+
+    const entry = {
+      clipId: clip.id,
+      blob,
+      mimeType,
+      size: blob.size,
+      duration,
+      lastTime,
+      ended: Boolean(clip.ended),
+      pauses,
+      pausesDuration,
+      pausesAnalyzedBlobSize,
+      savedAt: Date.now(),
+    };
+    savedClips.delete(clip.id);
+    savedClips.set(clip.id, entry);
+    evictSavedClips();
+    return true;
   }
 
   function snapshotFromMedia(clip, media) {
@@ -372,8 +472,14 @@
     }
 
     const t = media.currentTime;
-    // Ignore spurious 0 reset when a live element reports readyState 0 while we already tracked playback.
-    if (Number.isFinite(t) && t >= 0 && !(isLive && t === 0 && media.readyState === 0 && clip.lastTime > 0.05)) {
+    // Ignore spurious 0 reset when a live element reports readyState 0 while we already tracked playback,
+    // or while a restored/fallback element is still waiting for metadata to apply pendingFallbackSeek.
+    if (
+      Number.isFinite(t) &&
+      t >= 0 &&
+      !(isLive && t === 0 && media.readyState === 0 && clip.lastTime > 0.05) &&
+      !(!isLive && clip.pendingFallbackSeek !== null)
+    ) {
       clip.lastTime = t;
     }
 
@@ -459,6 +565,7 @@
       canSeek,
       canDownload: hasDownloadableSource(activeClip),
       canResume: !activeClip.liveDead || hasFallbackPlaybackSource(activeClip),
+      audioCached: savedClips.has(activeClip.id),
       isFallback: activeClip.usingFallback || (activeClip.liveDead && hasFallbackPlaybackSource(activeClip)),
       liveDead: activeClip.liveDead,
       mimeType: activeClip.mimeType || '',
@@ -571,6 +678,7 @@
     clip.lastTime = 0;
     clip.paused = true;
     clip.ended = false;
+    saveClipSnapshot(clip);
     syncTick();
     emitState(reason || 'start-paused-ready');
   }
@@ -679,6 +787,7 @@
       if (!isCurrentActiveSource()) return;
       snapshotFromMedia(clip, media);
       clip.paused = true;
+      saveClipSnapshot(clip);
       syncTick();
       emitState('pause');
     });
@@ -695,6 +804,7 @@
       }
       clip.paused = true;
       clip.ended = true;
+      saveClipSnapshot(clip);
       syncTick();
       emitState('ended');
     });
@@ -733,6 +843,7 @@
       }
       if (isCurrentActiveSource()) {
         snapshotFromMedia(clip, media);
+        saveClipSnapshot(clip);
         emitState('loadedmetadata');
       }
     });
@@ -740,6 +851,7 @@
     on('durationchange', () => {
       if (!isCurrentActiveSource()) return;
       snapshotFromMedia(clip, media);
+      saveClipSnapshot(clip);
       emitState('durationchange');
     });
 
@@ -1051,6 +1163,7 @@
         activeClip.pausesDuration = decoded.duration;
         activeClip.pausesAnalyzedBlobSize = blobSize;
         activeClip.pausesAnalyzing = false;
+        saveClipSnapshot(activeClip);
         postPauses(activeClip);
       })
       .catch(() => {
@@ -1073,6 +1186,7 @@
         activeClip.fallbackBlob = blob.slice(0, blob.size, blob.type);
         activeClip.mimeType = blob.type || activeClip.mimeType || '';
         ensureFallbackUrl(activeClip);
+        saveClipSnapshot(activeClip);
         emitState('blob-recovered');
         analyzeClipPauses(activeClip);
         if (activeClip.silentPreload && canFinalizeStartPause(activeClip, activeClip.liveAudio)) {
@@ -1114,8 +1228,11 @@
       return true;
     }
 
-    // Pause and dispose previous clip state cleanly.
+    // Snapshot/save & dispose previous clip cleanly so returning to it plays immediately.
     if (activeClip) {
+      const prevMedia = getActiveMedia(activeClip);
+      if (prevMedia) snapshotFromMedia(activeClip, prevMedia);
+      saveClipSnapshot(activeClip);
       cleanupClip(activeClip);
       activeClip = null;
     }
@@ -1208,9 +1325,120 @@
     clip.liveBindings = attachClipListeners(clip, audio, false);
     activeClip = clip;
     applyRateAndPitch(audio, preferredRate);
+    saveClipSnapshot(clip);
     syncTick();
     emitState('capture');
     if (clip.fallbackBlob) {
+      analyzeClipPauses(clip);
+    }
+    return true;
+  }
+
+  function restoreClip(entry, opts) {
+    if (!entry || !entry.blob || entry.blob.size <= 0) return false;
+    const show = !opts || opts.show !== false;
+    const shouldPlay = Boolean(opts && opts.play);
+
+    expectBackgroundUntilMs = 0;
+    savedClips.delete(entry.clipId);
+    savedClips.set(entry.clipId, entry);
+
+    if (activeClip && activeClip.id === entry.clipId) {
+      if (show) {
+        activeClip.dismissed = false;
+        activeClip.backgroundOnly = false;
+      }
+      if (shouldPlay) {
+        handleCommand({ type: 'PLAY' });
+      } else {
+        syncTick();
+        emitState('restore-active');
+      }
+      if (activeClip.pauses && activeClip.pauses.length > 0) {
+        postPauses(activeClip);
+      }
+      return true;
+    }
+
+    if (activeClip) {
+      const prevMedia = getActiveMedia(activeClip);
+      if (prevMedia) snapshotFromMedia(activeClip, prevMedia);
+      saveClipSnapshot(activeClip);
+      cleanupClip(activeClip);
+      activeClip = null;
+    }
+
+    const hasFiniteDur = Number.isFinite(entry.duration) && entry.duration > 0;
+    const restartFromStart = Boolean(entry.ended);
+    const safeTime = !restartFromStart && Number.isFinite(entry.lastTime) && entry.lastTime >= 0
+      ? (hasFiniteDur ? Math.min(entry.lastTime, entry.duration) : entry.lastTime)
+      : 0;
+    const clip = {
+      id: entry.clipId,
+      liveAudio: null,
+      liveSrc: '',
+      liveBindings: null,
+      liveDead: true,
+      fallbackAudio: null,
+      fallbackBindings: null,
+      fallbackBlob: entry.blob,
+      fallbackUrl: null,
+      fallbackBlobDirty: false,
+      pendingFallbackSeek: null,
+      fallbackPreMuted: false,
+      remoteUrl: null,
+      mseRecord: null,
+      isMediaStream: false,
+      mimeType: entry.mimeType || entry.blob.type || '',
+      usingFallback: true,
+      lastTime: safeTime,
+      lastDuration: hasFiniteDur ? entry.duration : NaN,
+      lastBuffered: hasFiniteDur ? [[0, entry.duration]] : [],
+      lastSeekable: hasFiniteDur ? [[0, entry.duration]] : [],
+      paused: true,
+      ended: false,
+      dismissed: !show,
+      backgroundOnly: false,
+      silentPreload: false,
+      pendingStartPause: false,
+      playPromisePending: false,
+      origMuted: false,
+      mutedForPreload: false,
+      pauses: Array.isArray(entry.pauses) ? entry.pauses : [],
+      pausesDuration: entry.pausesDuration || null,
+      pausesAnalyzedBlobSize: entry.pausesAnalyzedBlobSize || 0,
+      pausesAnalyzing: false,
+    };
+    activeClip = clip;
+
+    if (shouldPlay) {
+      let targetTime = safeTime;
+      if (clip.ended && hasFiniteDur && safeTime >= entry.duration - 0.15) {
+        targetTime = 0;
+        clip.ended = false;
+      }
+      switchToFallback(targetTime, true);
+    } else {
+      const setup = ensureFallbackAudio(clip);
+      if (setup) {
+        if (safeTime > 0) {
+          clip.pendingFallbackSeek = safeTime;
+        }
+        if (setup.needLoad) {
+          try {
+            setup.audio.load();
+          } catch {
+            // Ignore load errors.
+          }
+        }
+      }
+      syncTick();
+      emitState('restored');
+    }
+
+    if (clip.pauses && clip.pauses.length > 0) {
+      postPauses(clip);
+    } else if (clip.fallbackBlob && clip.pausesAnalyzedBlobSize !== clip.fallbackBlob.size) {
       analyzeClipPauses(clip);
     }
     return true;
@@ -1264,6 +1492,25 @@
       activeClip.backgroundOnly = false;
       syncTick();
       emitState('show');
+      return;
+    }
+
+    if (action === 'RESTORE_CLIP') {
+      const reqId = Number(cmd.clipId);
+      const entry = savedClips.get(reqId);
+      if (!entry || !entry.blob || entry.blob.size <= 0) {
+        postToUi({
+          type: 'RESTORE_FAILED',
+          source: SOURCE_HOOK,
+          channel: CHANNEL,
+          clipId: reqId,
+        });
+        return;
+      }
+      restoreClip(entry, {
+        show: cmd.show !== false,
+        play: Boolean(cmd.play),
+      });
       return;
     }
 
@@ -1660,6 +1907,7 @@
           record.complete = true;
           if (activeClip && activeClip.mseRecord === record) {
             activeClip.fallbackBlobDirty = true;
+            saveClipSnapshot(activeClip);
             if (activeClip.silentPreload) {
               finalizeStartPause(activeClip, 'start-paused-ready');
             } else {

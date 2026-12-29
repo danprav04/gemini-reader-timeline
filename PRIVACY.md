@@ -19,7 +19,7 @@ To provide its single purpose (controlling Gemini's Listen audio playback), the 
 1. **Active Listen audio stream / blob**
    - Captured temporarily in tab memory so you can pause, resume, scrub, skip, change playback speed, snap `Alt+Click` jumps to silence pauses, and download the clip locally on click.
    - When you click **Download**, the browser saves the audio file directly to your device's Downloads folder. If an in-memory Blob is unavailable, the Extension fetches only the active audio URL played in that tab to save it locally.
-   - Audio data is discarded when you load another clip or close the tab and is never written to persistent storage or transmitted to any third party.
+   - Audio data is kept in tab-scoped memory so returning to an already-generated response works immediately without regenerating, is discarded when you close the tab (or reload it), and is never written to persistent storage or transmitted to any third party.
 2. **Visible response text (transient)**
    - Read strictly on demand inside the active tab when you hold `Alt` and hover/click a Gemini response to estimate the matching timestamp in the audio clip.
    - Response text is never persisted, logged, or transmitted off your device.
