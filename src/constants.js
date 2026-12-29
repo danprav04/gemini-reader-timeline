@@ -49,19 +49,17 @@
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'BUTTON', 'INPUT', 'TEXTAREA',
     'SELECT', 'OPTION', 'MAT-ICON', 'AUDIO', 'VIDEO', 'CANVAS', 'IFRAME',
     'TEMPLATE', 'MODEL-THOUGHTS', 'THOUGHTS-CONTAINER', 'TOOL-CALL',
-    'TOOL-CALLS', 'AGENT-STEPS', 'ACTION-STEPS', 'TASK-STEPS',
-    'TASK-PROGRESS', 'STEP-LIST', 'EXECUTION-STEPS', 'PROCESSING-STATE',
-    'MAT-EXPANSION-PANEL', 'MAT-EXPANSION-PANEL-HEADER', 'MAT-PROGRESS-BAR',
-    'MAT-PROGRESS-SPINNER', 'SKILL-CARD', 'SKILLS-CARD', 'SKILL-CHIP',
-    'ATTACHMENT-CARD', 'ARTIFACT-CARD', 'SOURCE-CARD', 'SOURCES-CAROUSEL',
-    'CITATION-CARD', 'SOURCE-FOOTNOTE', 'GEM-CARD', 'DRIVE-CARD',
-    'FILE-CARD', 'MESSAGE-ACTIONS', 'RESPONSE-FOOTER', 'SEARCH-ENTRY-POINT',
-    'NAV', 'ASIDE', 'FOOTER', 'DETAILS',
+    'TOOL-CALLS', 'AGENT-STEPS', 'TASK-PROGRESS', 'EXECUTION-STEPS',
+    'PROCESSING-STATE', 'MAT-PROGRESS-BAR', 'MAT-PROGRESS-SPINNER',
+    'SKILL-CARD', 'SKILLS-CARD', 'SKILL-CHIP', 'ATTACHMENT-CARD',
+    'ARTIFACT-CARD', 'SOURCE-CARD', 'SOURCES-CAROUSEL', 'CITATION-CARD',
+    'SOURCE-FOOTNOTE', 'GEM-CARD', 'DRIVE-CARD', 'FILE-CARD',
+    'MESSAGE-ACTIONS', 'RESPONSE-FOOTER', 'SEARCH-ENTRY-POINT',
   ]);
   const SPOKEN_SKIP_ROLES = new Set([
-    'button', 'toolbar', 'menu', 'status', 'progressbar', 'log', 'navigation',
+    'button', 'toolbar', 'menu', 'progressbar',
   ]);
-  const NON_SPOKEN_TOKEN_RE = /(?:^|[-_\s])(?:katex-mathml|mjx-assistive-mml|sr-only|cdk-visually-hidden|code-block-decoration|header-container|response-footer|action-buttons|thoughts?-container|model-thoughts?|thought-process|thoughts?-content|thoughts?-wrapper|thinking-(?:panel|container|block|process|header|steps?)|reasoning-(?:panel|container|block|content|steps?)|agent-(?:steps?|trace|progress|actions?|log|status)|task-(?:steps?|progress|log|status|card)|tool-(?:calls?|steps?|trace|use|card|output|result)|execution-(?:trace|steps?|log)|processing-state|step-(?:list|tracker|container|row)|progress-steps?|status-tracker|action-log|chain-of-thought|plan-steps?|work-log|skill-(?:card|chip|preview|attachment|widget|container|banner|footer)|skills-(?:card|list|container)|gem-card|attachment-(?:card|chip|preview|container|list)|artifact-(?:card|chip|preview|container)|file-(?:card|chip|preview|attachment)|drive-(?:card|chip|preview)|source-(?:card|chip|footnote|preview)|sources-(?:card|list|carousel|container)|citation-(?:card|chip|list)|footnote-chip|reference-card|immersive-entry-chip|canvas-card|generated-image|image-card|chart-card|widget-card|suggestion-card|follow-?up|related-prompts?|message-actions|feedback-buttons|extension-header|attribution-container|grounding-chips?|search-entry-point|google-search-widget)(?:$|[-_\s])/i;
+  const NON_SPOKEN_TOKEN_RE = /(?:^|[-_\s])(?:katex-mathml|mjx-assistive-mml|sr-only|cdk-visually-hidden|code-block-decoration|response-footer|action-buttons|thoughts?-container|model-thoughts?|thought-process|thoughts?-content|thoughts?-wrapper|thinking-(?:panel|container|block|process|header|steps?)|reasoning-(?:panel|container|block|content|steps?)|agent-(?:steps?|trace|progress)|task-(?:steps?|progress)|tool-(?:calls?|steps?|trace)|execution-(?:trace|steps?)|processing-state|progress-steps?|status-tracker|chain-of-thought|skill-(?:card|chip|preview|attachment|widget|banner|footer)|skills-(?:card|list)|gem-card|attachment-(?:card|chip|preview)|artifact-(?:card|chip|preview)|file-(?:card|chip|preview|attachment)|drive-(?:card|chip|preview)|source-(?:card|chip|footnote|preview)|sources-(?:card|list|carousel)|citation-(?:card|chip|list)|footnote-chip|reference-card|immersive-entry-chip|canvas-card|generated-image|image-card|chart-card|widget-card|message-actions|feedback-buttons|grounding-chips?|search-entry-point|google-search-widget)(?:$|[-_\s])/i;
   const BIDI_ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
 
   function hasNonSpokenClass(el) {
@@ -194,6 +192,10 @@
         allParts.push(container.textContent || '');
       }
     }
-    return allParts.join(' ').replace(BIDI_ZERO_WIDTH_RE, '').replace(/\s+/g, ' ').trim();
+    const sig = allParts.join(' ').replace(BIDI_ZERO_WIDTH_RE, '').replace(/\s+/g, ' ').trim();
+    if (sig) return sig;
+    // Never return an empty signature if the selected containers actually hold visible text.
+    const fallback = containers.map((c) => (c && c.textContent) || '').join(' ');
+    return fallback.replace(BIDI_ZERO_WIDTH_RE, '').replace(/\s+/g, ' ').trim();
   };
 })();

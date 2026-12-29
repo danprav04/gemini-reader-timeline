@@ -2062,6 +2062,65 @@ await test('text-seek.js & constants.js handle Gemini Agent/Neon responses: skip
   const codeTotal = codeEntry.charOffsets[codeEntry.charOffsets.length - 1];
   // 20 Latin letters * 1.0 + 3 hyphens * 0.15 = 20.45 (not 20*0.55 + 3*4.2 = 23.6 with giant hyphen spikes).
   assert.ok(Math.abs(codeTotal - 20.45) < 0.05, `Expected inline code weight ~20.45, got ${codeTotal}`);
+
+  // 7. Regression guards: role="log", <details>, follow-up wrappers, and <p> containers must NEVER hide the response.
+  const logWrap = {
+    nodeType: 1,
+    tagName: 'DIV',
+    classList: { contains: () => false },
+    getAttribute: (k) => (k === 'role' ? 'log' : null),
+    parentElement: null,
+  };
+  const detailsWrap = {
+    nodeType: 1,
+    tagName: 'DETAILS',
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    parentElement: logWrap,
+  };
+  const proseInsideLog = {
+    nodeType: 1,
+    tagName: 'MESSAGE-CONTENT',
+    parentElement: detailsWrap,
+    classList: { contains: () => false },
+    getAttribute: () => null,
+    textContent: 'שלום עולם',
+  };
+  const respInLog = {
+    nodeType: 1,
+    tagName: 'MODEL-RESPONSE',
+    querySelectorAll: (sel) => (sel.includes('message-content') ? [proseInsideLog] : []),
+    textContent: 'שלום עולם',
+  };
+  assert.deepEqual(Array.from(getSpokenContainers(respInLog)), [proseInsideLog], 'role="log" and <details> must not strip prose containers');
+
+  // Container with <p> prose must never be treated as an agent trace even if it has an icon and "Complete".
+  const traceWithP = {
+    nodeType: 1,
+    tagName: 'DIV',
+    classList: { contains: () => false },
+    textContent: 'Complete answer here',
+    querySelector: (sel) => (sel === 'p' || sel.includes('svg') ? {} : null),
+    querySelectorAll: (sel) => (sel.includes('span') ? [statusSpan] : []),
+  };
+  assert.equal(isAgentTraceElement(traceWithP), false);
+
+  // If structural heuristics ever rejected every node, buildSpeechMap must retry semantic-only.
+  const onlyNode = { nodeType: 3, nodeValue: 'Fallback visible text', parentElement: skillCardEl };
+  skillCardEl.parentElement = mdProse2;
+  ctx.document.createTreeWalker = (_root, _what, filter) => {
+    let done = false;
+    return {
+      nextNode() {
+        if (done) return null;
+        done = true;
+        return filter.acceptNode(onlyNode) === 1 ? onlyNode : null;
+      },
+    };
+  };
+  const fallbackMap = buildSpeechMap([mdProse2]);
+  assert.equal(fallbackMap.entries.length, 1, 'semantic fallback must recover text when structural heuristics drop everything');
+  assert.equal(fallbackMap.entries[0].node, onlyNode);
 });
 
 console.log(`\nAll ${passed} checks passed.`);

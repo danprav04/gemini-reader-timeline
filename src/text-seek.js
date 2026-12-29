@@ -204,8 +204,14 @@
       return false;
     }
     if (containsProtectedProse(el)) return false;
+    // Never swallow a container holding real prose paragraphs.
+    try {
+      if (el.querySelector('p')) return false;
+    } catch {
+      // Ignore query errors.
+    }
     const totalLen = (el.textContent || '').trim().length;
-    if (totalLen === 0 || totalLen > 2500) return false;
+    if (totalLen === 0 || totalLen > 900) return false;
     let hasIndicator = false;
     try {
       hasIndicator = Boolean(
@@ -246,6 +252,12 @@
       return false;
     }
     if (containsProtectedProse(el)) return false;
+    // Never swallow a large multi-block response wrapper even if styled like a card.
+    try {
+      if (el.querySelector('h1, h2, h3, h4, ul, ol, blockquote')) return false;
+    } catch {
+      // Ignore query errors.
+    }
     let cs;
     try {
       cs = window.getComputedStyle(el);
@@ -257,6 +269,8 @@
       return false;
     }
     if (!hasCardSurface(el, cs)) return false;
+    const textLen = (el.textContent || '').trim().length;
+    if (textLen === 0 || textLen > 1400) return false;
     const role = el.getAttribute && String(el.getAttribute('role') || '').toLowerCase();
     const isInteractiveCard = (
       tag === 'A' ||
@@ -266,8 +280,6 @@
       cs.cursor === 'pointer'
     );
     if (isInteractiveCard) return true;
-    const textLen = (el.textContent || '').trim().length;
-    if (textLen === 0 || textLen > 1800) return false;
     if (hasClippedTextDescendant(el)) return true;
     // Non-interactive rounded surface card with an icon/avatar and no <p> prose block.
     if (typeof el.querySelector === 'function') {
@@ -284,7 +296,7 @@
     return false;
   }
 
-  function isSkippedElement(el, stopAt) {
+  function isSkippedElement(el, stopAt, allowStructural) {
     if (!el || el.nodeType !== 1) return false;
     if (sharedIsNonSpokenSemantic && sharedIsNonSpokenSemantic(el)) return true;
     const tag = el.tagName ? el.tagName.toUpperCase() : '';
@@ -292,7 +304,7 @@
     const ariaHidden = el.getAttribute && el.getAttribute('aria-hidden');
     if (ariaHidden === 'true') return true;
     const role = el.getAttribute && el.getAttribute('role');
-    if (role === 'button' || role === 'toolbar' || role === 'menu' || role === 'status' || role === 'progressbar' || role === 'log') return true;
+    if (role === 'button' || role === 'toolbar' || role === 'menu' || role === 'progressbar') return true;
     if (el.classList) {
       for (const cls of SKIP_CLASS_NAMES) {
         if (el.classList.contains(cls)) return true;
@@ -305,7 +317,7 @@
       // Ignore computed-style errors in non-DOM test contexts.
     }
     // Structural guards catch obfuscated Agent trace ("Complete") and Skill/Attachment cards inside prose containers.
-    if (el !== stopAt && (isAgentTraceElement(el) || isStandaloneCardElement(el))) {
+    if (allowStructural !== false && el !== stopAt && (isAgentTraceElement(el) || isStandaloneCardElement(el))) {
       return true;
     }
     return false;
@@ -359,7 +371,7 @@
    * Walks spoken text nodes inside `containerOrList` (one container or an ordered array),
    * computing cumulative weights and sentence/block breaks.
    */
-  function buildSpeechMap(containerOrList) {
+  function buildSpeechMap(containerOrList, allowStructural = true) {
     const containers = Array.isArray(containerOrList)
       ? containerOrList.filter(Boolean)
       : (containerOrList ? [containerOrList] : []);
@@ -395,7 +407,7 @@
       const skipCache = new Map();
       const checkSkipped = (el) => {
         if (skipCache.has(el)) return skipCache.get(el);
-        const res = isSkippedElement(el, container);
+        const res = isSkippedElement(el, container, allowStructural);
         skipCache.set(el, res);
         return res;
       };
@@ -456,6 +468,11 @@
 
         entries.push({ node, startWeight, charOffsets, text });
       }
+    }
+
+    // Safety fallback: if structural heuristics ever excluded everything, retry with semantic-only filtering.
+    if (allowStructural && entries.length === 0 && containers.length > 0) {
+      return buildSpeechMap(containers, false);
     }
 
     // Remove trailing break right at the very end of the response.
