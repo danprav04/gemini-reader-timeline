@@ -45,6 +45,10 @@
     return formatted + '×';
   };
 
+  const PROSE_ROOT_TAGS = new Set([
+    'MODEL-RESPONSE', 'MODEL-RESPONSE-CONTENT', 'RESPONSE-CONTAINER',
+    'STRUCTURED-CONTENT-CONTAINER', 'MESSAGE-CONTENT',
+  ]);
   const SPOKEN_SKIP_TAGS = new Set([
     'SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'BUTTON', 'INPUT', 'TEXTAREA',
     'SELECT', 'OPTION', 'MAT-ICON', 'AUDIO', 'VIDEO', 'CANVAS', 'IFRAME',
@@ -59,33 +63,75 @@
   const SPOKEN_SKIP_ROLES = new Set([
     'button', 'toolbar', 'menu', 'progressbar',
   ]);
-  const NON_SPOKEN_TOKEN_RE = /(?:^|[-_\s])(?:katex-mathml|mjx-assistive-mml|sr-only|cdk-visually-hidden|code-block-decoration|response-footer|action-buttons|thoughts?-container|model-thoughts?|thought-process|thoughts?-content|thoughts?-wrapper|thinking-(?:panel|container|block|process|header|steps?)|reasoning-(?:panel|container|block|content|steps?)|agent-(?:steps?|trace|progress)|task-(?:steps?|progress)|tool-(?:calls?|steps?|trace)|execution-(?:trace|steps?)|processing-state|progress-steps?|status-tracker|chain-of-thought|skill-(?:card|chip|preview|attachment|widget|banner|footer)|skills-(?:card|list)|gem-card|attachment-(?:card|chip|preview)|artifact-(?:card|chip|preview)|file-(?:card|chip|preview|attachment)|drive-(?:card|chip|preview)|source-(?:card|chip|footnote|preview)|sources-(?:card|list|carousel)|citation-(?:card|chip|list)|footnote-chip|reference-card|immersive-entry-chip|canvas-card|generated-image|image-card|chart-card|widget-card|message-actions|feedback-buttons|grounding-chips?|search-entry-point|google-search-widget)(?:$|[-_\s])/i;
+  // Exact class/data-test-id matches only — never substring-match state modifier classes
+  // like `processing-state-visible` or `has-thoughts` on Gemini's prose wrapper elements.
+  const NON_SPOKEN_CLASSES = new Set([
+    'katex-mathml', 'mjx-assistive-mml', 'sr-only', 'cdk-visually-hidden',
+    'code-block-decoration', 'response-footer', 'action-buttons',
+    'thought-container', 'thoughts-container', 'model-thought', 'model-thoughts',
+    'thought-process', 'thought-content', 'thoughts-content', 'thoughts-wrapper',
+    'thinking-panel', 'thinking-container', 'thinking-block', 'thinking-process',
+    'thinking-header', 'thinking-step', 'thinking-steps',
+    'reasoning-panel', 'reasoning-container', 'reasoning-block', 'reasoning-content',
+    'reasoning-step', 'reasoning-steps',
+    'agent-step', 'agent-steps', 'agent-trace', 'agent-progress',
+    'task-step', 'task-steps', 'task-progress',
+    'tool-call', 'tool-calls', 'tool-step', 'tool-steps', 'tool-trace',
+    'execution-trace', 'execution-step', 'execution-steps',
+    'processing-state', 'progress-step', 'progress-steps', 'status-tracker',
+    'chain-of-thought',
+    'skill-card', 'skills-card', 'skill-chip', 'skill-preview', 'skill-attachment',
+    'skill-widget', 'skill-banner', 'skill-footer', 'skills-list',
+    'gem-card', 'attachment-card', 'attachment-chip', 'attachment-preview',
+    'artifact-card', 'artifact-chip', 'artifact-preview',
+    'file-card', 'file-chip', 'file-preview', 'file-attachment',
+    'drive-card', 'drive-chip', 'drive-preview',
+    'source-card', 'source-chip', 'source-footnote', 'source-preview',
+    'sources-card', 'sources-list', 'sources-carousel',
+    'citation-card', 'citation-chip', 'citation-list', 'footnote-chip',
+    'reference-card', 'immersive-entry-chip', 'canvas-card',
+    'generated-image', 'image-card', 'chart-card', 'widget-card',
+    'message-actions', 'feedback-buttons', 'grounding-chip', 'grounding-chips',
+    'search-entry-point', 'google-search-widget',
+  ]);
   const BIDI_ZERO_WIDTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
 
   function hasNonSpokenClass(el) {
     if (!el.classList) return false;
     if (typeof el.classList[Symbol.iterator] === 'function') {
       for (const cls of el.classList) {
-        if (NON_SPOKEN_TOKEN_RE.test(cls)) return true;
+        if (NON_SPOKEN_CLASSES.has(String(cls).toLowerCase())) return true;
       }
       return false;
     }
     const rawCls = typeof el.className === 'string' ? el.className : '';
-    if (rawCls && NON_SPOKEN_TOKEN_RE.test(rawCls)) return true;
+    if (rawCls) {
+      for (const token of rawCls.split(/\s+/)) {
+        if (token && NON_SPOKEN_CLASSES.has(token.toLowerCase())) return true;
+      }
+    }
     return false;
   }
 
   GRT.isNonSpokenSemanticElement = function isNonSpokenSemanticElement(el) {
     if (!el || el.nodeType !== 1) return false;
     const tag = el.tagName ? el.tagName.toUpperCase() : '';
+    // Never classify Gemini's core response wrapper elements as non-spoken based on modifier classes.
+    if (PROSE_ROOT_TAGS.has(tag)) return false;
+    if (el.classList && typeof el.classList.contains === 'function' && (
+      el.classList.contains('markdown') ||
+      el.classList.contains('model-response-text') ||
+      el.classList.contains('response-container')
+    )) {
+      return false;
+    }
     if (SPOKEN_SKIP_TAGS.has(tag)) return true;
-    if (tag && NON_SPOKEN_TOKEN_RE.test(tag)) return true;
     const ariaHidden = el.getAttribute && el.getAttribute('aria-hidden');
     if (ariaHidden === 'true') return true;
     const role = el.getAttribute && el.getAttribute('role');
     if (role && SPOKEN_SKIP_ROLES.has(String(role).toLowerCase())) return true;
     const testId = el.getAttribute && el.getAttribute('data-test-id');
-    if (testId && NON_SPOKEN_TOKEN_RE.test(String(testId))) return true;
+    if (testId && NON_SPOKEN_CLASSES.has(String(testId).toLowerCase())) return true;
     if (hasNonSpokenClass(el)) return true;
     return false;
   };
@@ -106,7 +152,6 @@
         if (j === idx) continue;
         const other = list[j];
         if (other && typeof other.contains === 'function' && other !== el && other.contains(el)) {
-          // Keep the outermost prose container when e.g. .model-response-text is inside message-content.
           return false;
         }
       }
@@ -161,7 +206,12 @@
 
   GRT.getSpokenContainers = function getSpokenContainers(respEl) {
     if (!respEl) return [];
-    const primary = allNonSkippedMatches(respEl, 'message-content, .model-response-text').filter(hasUsableText);
+    // Prefer tight <message-content> elements over outer <structured-content-container class="model-response-text">,
+    // which also wraps sibling thoughts/trace/skill cards.
+    const messageContents = allNonSkippedMatches(respEl, 'message-content').filter(hasUsableText);
+    const primary = messageContents.length > 0
+      ? messageContents
+      : allNonSkippedMatches(respEl, '.model-response-text').filter(hasUsableText);
     const secondary = allNonSkippedMatches(respEl, '.markdown').filter((el) => {
       if (!hasUsableText(el)) return false;
       for (const p of primary) {

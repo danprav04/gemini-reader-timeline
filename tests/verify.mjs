@@ -2409,4 +2409,73 @@ await test('text-seek.js & constants.js allow Alt+Click while prompt box is focu
   assert.ok(seeker.resolveTargetAtPoint(120, 210, pEl)?.canJump);
 });
 
+await test('constants.js never filters Gemini STRUCTURED-CONTENT-CONTAINER with processing-state-visible / has-thoughts and prefers tight MESSAGE-CONTENT', () => {
+  const ctx = {
+    globalThis: {},
+    NodeFilter: { SHOW_TEXT: 4, FILTER_SKIP: 3, FILTER_REJECT: 2, FILTER_ACCEPT: 1 },
+  };
+  ctx.globalThis = ctx;
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, 'src/constants.js'), 'utf8'), ctx);
+  const { getSpokenContainers, isNonSpokenSemanticElement } = ctx.globalThis.__GRT;
+
+  const makeClassList = (str) => {
+    const arr = str ? str.split(/\s+/).filter(Boolean) : [];
+    const set = new Set(arr);
+    return {
+      contains: (c) => set.has(c),
+      [Symbol.iterator]: () => arr[Symbol.iterator](),
+    };
+  };
+
+  // Exact ancestor structure captured from Gemini Neon.
+  const resp = { nodeType: 1, tagName: 'MODEL-RESPONSE', classList: makeClassList(''), getAttribute: () => null };
+  const respContainer = { nodeType: 1, tagName: 'RESPONSE-CONTAINER', parentElement: resp, classList: makeClassList('reduced-bottom-padding enable-luminous-sources ng-star-inserted'), getAttribute: () => null };
+  const structured = {
+    nodeType: 1,
+    tagName: 'STRUCTURED-CONTENT-CONTAINER',
+    parentElement: respContainer,
+    classList: makeClassList('model-response-text has-thoughts processing-state-visible ng-star-inserted'),
+    getAttribute: () => null,
+    textContent: 'trace + prose + skill card',
+    contains: (n) => n === structured || n === divContainer || n === msgContent,
+  };
+  const divContainer = { nodeType: 1, tagName: 'DIV', parentElement: structured, classList: makeClassList('container'), getAttribute: () => null };
+  const msgContent = {
+    nodeType: 1,
+    tagName: 'MESSAGE-CONTENT',
+    parentElement: divContainer,
+    classList: makeClassList('ng-star-inserted'),
+    getAttribute: () => null,
+    textContent: 'בכרטיס העליון של הלוח אנחנו מתחילים מהתמונה הגיאומטרית',
+    contains: (n) => n === msgContent || n === md,
+  };
+  const md = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: msgContent,
+    classList: makeClassList('markdown markdown-main-panel md-content tutor-markdown-rendering'),
+    getAttribute: () => null,
+    textContent: msgContent.textContent,
+    contains: (n) => n === md,
+  };
+  const exactProcessingState = {
+    nodeType: 1,
+    tagName: 'DIV',
+    parentElement: structured,
+    classList: makeClassList('processing-state'),
+    getAttribute: () => null,
+  };
+
+  assert.equal(isNonSpokenSemanticElement(structured), false, 'processing-state-visible must NOT skip STRUCTURED-CONTENT-CONTAINER');
+  assert.equal(isNonSpokenSemanticElement(exactProcessingState), true, 'exact processing-state element must still be skipped');
+
+  resp.querySelectorAll = (sel) => {
+    if (sel === 'message-content') return [msgContent];
+    if (sel === '.model-response-text') return [structured];
+    if (sel === '.markdown') return [md];
+    return [];
+  };
+  assert.deepEqual(Array.from(getSpokenContainers(resp)), [msgContent], 'must select tight MESSAGE-CONTENT over outer STRUCTURED-CONTENT-CONTAINER');
+});
+
 console.log(`\nAll ${passed} checks passed.`);

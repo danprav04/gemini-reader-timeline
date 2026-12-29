@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Reader Timeline for Gemini",
-  "version": "1.3.8",
+  "version": "1.3.9",
   "description": "Floating audio controller for Gemini Listen: scrubbable timeline, Alt+Click text seek, speed pills, shortcuts, and clip download.",
   "homepage_url": "https://github.com/danprav04/gemini-reader-timeline",
   "minimum_chrome_version": "116",
